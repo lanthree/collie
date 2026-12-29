@@ -1454,14 +1454,14 @@
     }
     if (upd) {
       if (isRefreshing) {
-        // Keep the freshness label's slot while its text temporarily changes. The
-        // popover aligns its header from the right; otherwise shorter copy nudges the label.
-        if (!upd.style.inlineSize && upd.offsetWidth) upd.style.inlineSize = `${upd.getBoundingClientRect().width}px`;
+        // Reserve at least the previous freshness label's width so shorter syncing copy
+        // does not nudge the right-aligned header, while still allowing longer copy to grow.
+        if (!upd.style.minInlineSize && upd.offsetWidth) upd.style.minInlineSize = `${upd.getBoundingClientRect().width}px`;
         upd.textContent = tr("quota.syncing", "同步中…");
         upd.title = tr("quota.syncing", "同步中…");
         upd.classList.remove("is-stale");
       } else {
-        if (upd.style.inlineSize) upd.style.inlineSize = "";
+        if (upd.style.minInlineSize) upd.style.minInlineSize = "";
         const fresh = summarizeFreshness(snapshot, nowMs);
         upd.textContent = fresh.text;
         upd.title = fresh.title;

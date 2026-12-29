@@ -583,6 +583,7 @@ progress.q-ring.is-unavailable {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: end;
 }
 #qp-updated.is-stale {
   color: var(--attn);
@@ -627,9 +628,7 @@ progress.q-ring.is-unavailable {
   stroke-linejoin: round;
 }
 .qp-refresh svg {
-  transform-box: view-box;
   transform-origin: 50% 50%;
-  stroke-width: 2;
 }
 .qp-refresh.is-spinning svg {
   animation: q-spin .75s linear infinite;
