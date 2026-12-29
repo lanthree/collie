@@ -1357,8 +1357,8 @@ func TestTodayViewRouterCLIAuthErrorRecovery(t *testing.T) {
 			if !ok {
 				t.Fatalf("expected recovered auth error %s to archive into Quiet, got %+v", id, tv.Quiet)
 			}
-			if q.Reason != "已恢复" {
-				t.Fatalf("recovered auth error %s quiet reason = %q, want 已恢复", id, q.Reason)
+			if q.ReasonKind != "recovered" || q.Reason != "" {
+				t.Fatalf("recovered auth error %s quiet reason_kind=%q reason=%q, want reason_kind=recovered reason=\"\"", id, q.ReasonKind, q.Reason)
 			}
 		}
 	})
@@ -1411,6 +1411,98 @@ func TestTodayViewRouterCLIAuthErrorRecovery(t *testing.T) {
 		e12, ok := recentByLatest["e12"]
 		if !ok || e12.Status != "attn" || e12.ErrorKind != "auth" {
 			t.Fatalf("newer unresolved antigravity auth error e12 must stay in Recent as attn/auth, got %+v", tv.Recent)
+		}
+	})
+
+	t.Run("active_deduped_router_auth_error_stays_attn_after_earlier_reply", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.nowFn = func() time.Time { return now }
+		// Simulates: auth notice -> normal reply -> repeated auth error (deduped in
+		// chat:main, so no second event entry was emitted, but live sp.routerErr is set).
+		sp.routerErr = newCLIAuthRouterError("antigravity", "token expired again")
+		sp.st.Entries = append(sp.st.Entries,
+			&Entry{
+				ID:     "e20",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   formatRouterCLIAuthNotice("antigravity"),
+				At:     now.Add(-8 * time.Minute),
+			},
+			&Entry{
+				ID:     "e21",
+				Role:   "collie",
+				Thread: mainThread,
+				Text:   "短暂恢复后的一次正常回复。",
+				At:     now.Add(-5 * time.Minute),
+			},
+		)
+		sp.mu.Unlock()
+
+		tv := sp.s.buildTodayView(context.Background(), now, dayStart, dayStart, "2026-12-28")
+		var found *todayTopicItem
+		for i := range tv.Recent {
+			if tv.Recent[i].LatestID == "e20" {
+				found = &tv.Recent[i]
+				break
+			}
+		}
+		if found == nil || found.Status != "attn" || found.ErrorKind != "auth" {
+			t.Fatalf("deduped active auth error e20 must stay in Recent as attn/auth, got recent=%+v quiet=%+v", tv.Recent, tv.Quiet)
+		}
+	})
+
+	t.Run("non_auth_router_error_not_archived_and_alias_normalization", func(t *testing.T) {
+		t.Parallel()
+		// Verify canonical alias normalization between agy/antigravity and cursor/cursor-agent.
+		if !isSameRouterAuthEngine(formatRouterCLIAuthNotice("antigravity"), "agy") {
+			t.Fatalf("expected antigravity auth notice to match wake kind agy")
+		}
+		if !isSameRouterAuthEngine("底层 CLI（antigravity）未登录", "agy") {
+			t.Fatalf("expected CLI(antigravity) notice to match wake kind agy")
+		}
+		if !isSameRouterAuthEngine(formatRouterCLIAuthNotice("cursor"), "cursor-agent") {
+			t.Fatalf("expected cursor auth notice to match wake kind cursor-agent")
+		}
+
+		// Non-auth standalone router error (no CLI auth bin / errorKind != "auth")
+		// must NOT be archived by this CLI-auth recovery rule.
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.nowFn = func() time.Time { return now }
+		sp.st.Entries = append(sp.st.Entries,
+			&Entry{
+				ID:     "e30",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   "HTTP 503 Service Unavailable: upstream timeout",
+				At:     now.Add(-15 * time.Minute),
+			},
+			&Entry{
+				ID:     "e31",
+				Role:   "collie",
+				Thread: mainThread,
+				Text:   "后续正常回复。",
+				At:     now.Add(-10 * time.Minute),
+			},
+		)
+		sp.mu.Unlock()
+
+		tv := sp.s.buildTodayView(context.Background(), now, dayStart, dayStart, "2026-12-28")
+		var found *todayTopicItem
+		for i := range tv.Recent {
+			if tv.Recent[i].LatestID == "e30" {
+				found = &tv.Recent[i]
+				break
+			}
+		}
+		if found == nil || found.Status != "attn" {
+			t.Fatalf("non-auth standalone router error e30 must stay in Recent/attn, got recent=%+v quiet=%+v", tv.Recent, tv.Quiet)
 		}
 	})
 }

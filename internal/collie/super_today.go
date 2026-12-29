@@ -60,7 +60,7 @@ type todayQuietItem struct {
 	Time       string    `json:"time"`
 	FiredAt    time.Time `json:"fired_at"`
 	Status     string    `json:"status"`                // "silent" | "skipped"
-	ReasonKind string    `json:"reason_kind,omitempty"` // "check_cmd" | "no_signals" | "silent_run" | "dream_skipped"
+	ReasonKind string    `json:"reason_kind,omitempty"` // "check_cmd" | "no_signals" | "silent_run" | "dream_skipped" | "recovered"
 	Reason     string    `json:"reason,omitempty"`
 	Topic      string    `json:"topic,omitempty"`
 }
@@ -248,7 +248,11 @@ func (s *Server) buildTodayView(ctx context.Context, now, todayStart, dayStart t
 		}
 		builtinTimers[kind] = cp
 	}
-	hasActiveRouterErr := sp.routerErr != nil
+	var activeRouterErr *RouterErrorView
+	if sp.routerErr != nil {
+		cp := *sp.routerErr
+		activeRouterErr = &cp
+	}
 	rdb := sp.readDB()
 	sp.mu.Unlock()
 
@@ -763,12 +767,14 @@ func (s *Server) buildTodayView(ctx context.Context, now, todayStart, dayStart t
 			timeStr = displayAt.In(loc).Format("15:04")
 		}
 
-		// Resolve recovered standalone router error events (e.g. CLI auth notices
-		// emitted as untagged `event` entries with Ref==routerName, Tone=="error"):
+		// Resolve recovered standalone router CLI auth error events (emitted as
+		// untagged `event` entries with Ref==routerName, Tone=="error", errorKind=="auth"):
 		// once Collie subsequently replies normally, completes a session handoff,
-		// or switches to a different engine, the earlier error is no longer pending.
+		// or switches to a different engine (and no live auth error remains for
+		// the same engine today), the earlier notice is no longer pending.
 		routerErrRecovered := false
-		if errorKind != "" && b.topic == "" && !b.hasUserMsg && !b.hasCollieReply && len(b.entries) > 0 {
+		quietReasonKind := ""
+		if errorKind == "auth" && b.topic == "" && !b.hasUserMsg && !b.hasCollieReply && len(b.entries) > 0 {
 			allRouterErr := true
 			for _, e := range b.entries {
 				if e == nil || e.Role != "event" || e.Ref != routerName || e.Tone != "error" {
@@ -776,11 +782,12 @@ func (s *Server) buildTodayView(ctx context.Context, now, todayStart, dayStart t
 					break
 				}
 			}
-			if allRouterErr && isStandaloneRouterErrorRecovered(b.entries[len(b.entries)-1], dayEntries, isToday, hasActiveRouterErr) {
+			if allRouterErr && isStandaloneRouterErrorRecovered(b.entries[len(b.entries)-1], dayEntries, isToday, activeRouterErr) {
 				routerErrRecovered = true
 				errorKind = ""
-				summary = "已恢复"
-				summarySource = "fallback"
+				summary = ""
+				summarySource = ""
+				quietReasonKind = "recovered"
 			}
 		}
 
@@ -818,17 +825,18 @@ func (s *Server) buildTodayView(ctx context.Context, now, todayStart, dayStart t
 		isPureUntaggedEvent := b.topic == "" && itemRootID == ""
 		if isPureUntaggedEvent && !closed && !hasArtifacts && !hasPending && !hasActiveWorker && !hasBlockedWorker && !hasEventAlert && errorKind == "" {
 			reason := ""
-			if summary != "" && summary != title {
+			if quietReasonKind == "" && summary != "" && summary != title {
 				reason = summary
 			}
 			quietFromEvents = append(quietFromEvents, todayQuietItem{
-				ID:      firstNonEmpty(b.latestID, b.rootID),
-				Kind:    "event",
-				Title:   title,
-				Time:    timeStr,
-				FiredAt: displayAt,
-				Status:  "silent",
-				Reason:  reason,
+				ID:         firstNonEmpty(b.latestID, b.rootID),
+				Kind:       "event",
+				Title:      title,
+				Time:       timeStr,
+				FiredAt:    displayAt,
+				Status:     "silent",
+				ReasonKind: quietReasonKind,
+				Reason:     reason,
 			})
 			continue
 		}
@@ -971,6 +979,23 @@ func parseRouterWakeKind(text string) string {
 	return strings.ToLower(strings.TrimSpace(m[1]))
 }
 
+func canonicalRouterAuthEngine(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if c, ok := kinds[s]; ok && c != "" {
+		s = c
+	}
+	if specBin := strings.ToLower(strings.TrimSpace(cliAuthSpecFor(s).Bin)); specBin != "" {
+		if c, ok := kinds[specBin]; ok && c != "" {
+			return c
+		}
+		return specBin
+	}
+	return s
+}
+
 func isSameRouterAuthEngine(errText, wakeKind string) bool {
 	errBin := parseCLIAuthNoticeBin(errText)
 	wk := strings.ToLower(strings.TrimSpace(wakeKind))
@@ -980,8 +1005,7 @@ func isSameRouterAuthEngine(errText, wakeKind string) bool {
 	if errBin == wk {
 		return true
 	}
-	specBin := strings.ToLower(strings.TrimSpace(cliAuthSpecFor(wk).Bin))
-	return specBin != "" && specBin == errBin
+	return canonicalRouterAuthEngine(errBin) == canonicalRouterAuthEngine(wk)
 }
 
 func isNormalCollieRecoveryReply(e *Entry) bool {
@@ -1007,18 +1031,29 @@ func todayEntryAfter(later, earlier *Entry) bool {
 	return idNum(later.ID) > idNum(earlier.ID)
 }
 
-// isStandaloneRouterErrorRecovered reports whether a standalone router error
-// event (e.g. underlying CLI not signed in) has been superseded by a later
-// recovery signal on the same day in chat:main:
+// isStandaloneRouterErrorRecovered reports whether a standalone router CLI auth
+// error event has been superseded by a later recovery signal on the same day in
+// chat:main:
 //   - a normal non-error Collie reply;
 //   - a completed session handoff event (`ref == "h:..."`);
-//   - a router wake-up (`Collie 已唤醒（<kind>）`) on a different engine (or for
-//     non-CLI-auth router errors, any wake-up when no live router error remains).
-func isStandaloneRouterErrorRecovered(errEntry *Entry, dayEntries []*Entry, isToday, hasActiveRouterErr bool) bool {
+//   - a router wake-up (`Collie 已唤醒（<kind>）`) on a different engine.
+//
+// When viewing today and a live auth routerErr is still active for the same
+// engine (including a deduped repeat error after an earlier normal reply), the
+// notice stays in Needs Attention rather than being archived as recovered.
+func isStandaloneRouterErrorRecovered(errEntry *Entry, dayEntries []*Entry, isToday bool, activeRouterErr *RouterErrorView) bool {
 	if errEntry == nil {
 		return false
 	}
 	errBin := parseCLIAuthNoticeBin(errEntry.Text)
+	if errBin == "" {
+		return false
+	}
+	if isToday && activeRouterErr != nil && activeRouterErr.Code == "auth" {
+		if strings.TrimSpace(activeRouterErr.Kind) == "" || isSameRouterAuthEngine(errEntry.Text, activeRouterErr.Kind) {
+			return false
+		}
+	}
 	for _, later := range dayEntries {
 		if !todayEntryAfter(later, errEntry) {
 			continue
@@ -1032,11 +1067,7 @@ func isStandaloneRouterErrorRecovered(errEntry *Entry, dayEntries []*Entry, isTo
 			}
 			if later.Ref == routerName {
 				if wakeKind := parseRouterWakeKind(later.Text); wakeKind != "" {
-					if errBin != "" {
-						if !isSameRouterAuthEngine(errEntry.Text, wakeKind) {
-							return true
-						}
-					} else if !isToday || !hasActiveRouterErr {
+					if !isSameRouterAuthEngine(errEntry.Text, wakeKind) {
 						return true
 					}
 				}

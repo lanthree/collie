@@ -156,6 +156,8 @@ func TestTodayViewContractsAndRuntime(t *testing.T) {
 		`"today.err.rate_limit": "Rate limited — retrying shortly"`,
 		`"today.quietReason.check_cmd": "检查脚本无新增输出"`,
 		`"today.quietReason.check_cmd": "Checked — no changes"`,
+		`"today.quietReason.recovered": "已恢复"`,
+		`"today.quietReason.recovered": "Recovered"`,
 	} {
 		if !strings.Contains(i18nSrc, want) {
 			t.Fatalf("web/i18n.js missing %q", want)
