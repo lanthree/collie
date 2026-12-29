@@ -1328,7 +1328,7 @@ func fetchAgyModelsWithOverride(ctx context.Context, bin string, prefixArgs []st
 	if d := darwinSafeSubprocessDir(""); d != "" {
 		cmd.Dir = d
 	}
-	baseEnv := os.Environ()
+	baseEnv := sanitizePluginBaseEnv(os.Environ())
 	if len(env) > 0 {
 		baseEnv = mergePluginEnv(baseEnv, env)
 	}

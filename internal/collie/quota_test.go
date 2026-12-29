@@ -3610,3 +3610,197 @@ printf 'gemini-3-pro\tGemini 3 Pro\nclaude-sonnet-4\tClaude Sonnet 4\n'
 		t.Fatalf("agyModels file override env = %q, want file-ok", string(b))
 	}
 }
+
+func TestQuotaOverrideSigEnvHashAndBackoffInvalidation(t *testing.T) {
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	customDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	overrideBin := filepath.Join(customDir, "agy-wrap")
+	if err := os.WriteFile(overrideBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	curEnv := map[string]string{"PROFILE": "dev", "API_SECRET": "secret-val-111"}
+	qm := newQuotaManager(home, collieDir)
+	qm.engineOverride = func(canonKind string) (EngineLaunchOverride, bool) {
+		if canonKind == "agy" {
+			return EngineLaunchOverride{Command: overrideBin, Env: curEnv}, true
+		}
+		return EngineLaunchOverride{}, false
+	}
+
+	sigDev := qm.resolveQuotaCommand("agy").sig
+	if strings.Contains(sigDev, "secret-val-111") || strings.Contains(sigDev, "dev") {
+		t.Fatalf("spec.sig must not leak raw env values: %q", sigDev)
+	}
+
+	// Same-length env value change ("dev" -> "pro") must produce a distinct signature.
+	curEnv = map[string]string{"PROFILE": "pro", "API_SECRET": "secret-val-111"}
+	sigPro := qm.resolveQuotaCommand("agy").sig
+	if sigDev == sigPro {
+		t.Fatalf("same-length env value change produced colliding sig: %q", sigDev)
+	}
+}
+
+func TestQuotaOverrideEffectiveDirsAndSanitizedBaseEnv(t *testing.T) {
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	customDir := filepath.Join(home, "wrappers")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("COLLIE_TOKEN", "hub-secret-must-not-leak")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	// Populate default ~/.codex with custom provider config.toml (would degrade default collectCodex),
+	// and default ~/.claude with custom API settings + statusline cache (would short-circuit default collectClaude).
+	defaultCodexHome := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(defaultCodexHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultCodexHome, "config.toml"), []byte("model_provider = \"custom-gw\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defaultClaudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(defaultClaudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultClaudeDir, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://gw.example.com"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(collieDir, "quota")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	statuslineJSON := fmt.Sprintf(`{"plan":"DefaultCache","updated_at":%q,"rate_limits":{"five_hour":{"used_percentage":10,"resets_at":%d}}}`, nowStr, time.Now().Add(2*time.Hour).Unix())
+	if err := os.WriteFile(filepath.Join(cacheDir, "claude-statusline.json"), []byte(statuslineJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean override dirs for codex and claude.
+	ovCodexHome := filepath.Join(home, "ov-codex-home")
+	ovClaudeDir := filepath.Join(home, "ov-claude-dir")
+	if err := os.MkdirAll(ovCodexHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ovClaudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	leakCodex := filepath.Join(home, "leak-codex.txt")
+	leakClaude := filepath.Join(home, "leak-claude.txt")
+	leakAgy := filepath.Join(home, "leak-agy.txt")
+	leakCursor := filepath.Join(home, "leak-cursor.txt")
+	leakModels := filepath.Join(home, "leak-models.txt")
+
+	codexBin := filepath.Join(customDir, "codex-ov")
+	codexScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s' "$COLLIE_TOKEN" > %q
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":1,"result":{"userAgent":"codex-ov"}}\n'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      printf '{"id":2,"result":{"rateLimits":{"planType":"pro","primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1800000000}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+`, leakCodex)
+	if err := os.WriteFile(codexBin, []byte(codexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeBin := filepath.Join(customDir, "claude-ov")
+	claudeScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s' "$COLLIE_TOKEN" > %q
+printf '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}\n'
+`, leakClaude)
+	if err := os.WriteFile(claudeBin, []byte(claudeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	agyBin := filepath.Join(customDir, "agy-ov")
+	agyScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s' "$COLLIE_TOKEN" > %q
+if [ "$1" = "models" ]; then
+  printf '%%s' "$COLLIE_TOKEN" > %q
+  printf 'gemini-3-pro\tGemini 3 Pro\n'
+  exit 0
+fi
+printf '{"response":"Usage:\nGemini: 90%% left (resets in 2h)\n"}\n'
+`, leakAgy, leakModels)
+	if err := os.WriteFile(agyBin, []byte(agyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cursorBin := filepath.Join(customDir, "cursor-ov")
+	cursorScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s' "$COLLIE_TOKEN" > %q
+printf 'Logged in as test-user\n'
+`, leakCursor)
+	if err := os.WriteFile(cursorBin, []byte(cursorScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &Super{
+		dir: collieDir,
+		st: &State{
+			Settings: Settings{
+				EngineOverrides: map[string]EngineLaunchOverride{
+					"codex":  {Command: codexBin, Env: map[string]string{"CODEX_HOME": ovCodexHome}},
+					"claude": {Command: claudeBin, Env: map[string]string{"CLAUDE_CONFIG_DIR": ovClaudeDir}},
+					"agy":    {Command: agyBin},
+					"cursor": {Command: cursorBin},
+				},
+			},
+		},
+	}
+	srv := &Server{home: home, sup: sp}
+	qm := srv.quotaMgr()
+
+	// Codex override must ignore default ~/.codex custom provider config.toml and probe the override binary.
+	codexQ := qm.collectCodex(context.Background())
+	if codexQ.Status != "ok" || len(codexQ.Pools) == 0 || codexQ.Pools[0].Windows[0].RemainingPct != 80 {
+		t.Fatalf("collectCodex with overridden CODEX_HOME got %+v, want status=ok remaining=80%%", codexQ)
+	}
+
+	// Claude override must skip default statusLine cache and default ~/.claude custom API settings.
+	claudeQ := qm.collectClaude(context.Background())
+	if claudeQ.Status != "optin" || claudeQ.Plan == "DefaultCache" || strings.Contains(claudeQ.Plan, "API") {
+		t.Fatalf("collectClaude with overridden CLAUDE_CONFIG_DIR got %+v, want optin Pro (not DefaultCache/API)", claudeQ)
+	}
+
+	// Agy quota, Cursor quota, and agyModels must all strip COLLIE_TOKEN from base env.
+	_ = qm.collectAgy(context.Background())
+	_ = qm.collectCursor(context.Background())
+	info := &ModelInfo{}
+	srv.agyModels(context.Background(), info)
+	if len(info.Models) != 1 {
+		t.Fatalf("agyModels got %+v, want 1 model", info.Models)
+	}
+
+	for name, fp := range map[string]string{
+		"codex":     leakCodex,
+		"claude":    leakClaude,
+		"agy":       leakAgy,
+		"cursor":    leakCursor,
+		"agyModels": leakModels,
+	} {
+		b, err := os.ReadFile(fp)
+		if err != nil {
+			t.Fatalf("%s wrapper did not write leak check file: %v", name, err)
+		}
+		if len(b) != 0 {
+			t.Fatalf("%s leaked COLLIE_TOKEN=%q into subprocess env", name, string(b))
+		}
+	}
+}
