@@ -1215,3 +1215,202 @@ func TestTodayViewStandalonePeerEventMovesToQuiet(t *testing.T) {
 		t.Fatalf("untagged user/collie thread e906 must stay in Recent, got %+v", tv.Recent)
 	}
 }
+
+func TestTodayViewRouterCLIAuthErrorRecovery(t *testing.T) {
+	t.Parallel()
+	loc := time.Local
+	now := time.Date(2026, 12, 28, 19, 30, 0, 0, loc)
+	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, loc)
+
+	t.Run("unresolved_auth_error_stays_attn", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.nowFn = func() time.Time { return now }
+		sp.routerErr = newCLIAuthRouterError("antigravity", "not logged in")
+		sp.st.Entries = append(sp.st.Entries,
+			&Entry{
+				ID:     "e1",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "info",
+				Thread: mainThread,
+				Text:   "Collie 已唤醒（antigravity）",
+				At:     now.Add(-20 * time.Minute),
+			},
+			&Entry{
+				ID:     "e2",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   formatRouterCLIAuthNotice("antigravity"),
+				At:     now.Add(-19 * time.Minute),
+			},
+			// Same-engine retry wake-up without a normal reply must NOT prematurely clear attn.
+			&Entry{
+				ID:     "e3",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "info",
+				Thread: mainThread,
+				Text:   "Collie 已唤醒（antigravity）",
+				At:     now.Add(-18 * time.Minute),
+			},
+			// Error-toned Collie reply must NOT clear attn either.
+			&Entry{
+				ID:     "e4",
+				Role:   "collie",
+				Tone:   "error",
+				Thread: mainThread,
+				Topic:  "Debug",
+				Text:   "HTTP 401 Unauthorized: token expired",
+				At:     now.Add(-17 * time.Minute),
+			},
+		)
+		sp.mu.Unlock()
+
+		tv := sp.s.buildTodayView(context.Background(), now, dayStart, dayStart, "2026-12-28")
+		var found *todayTopicItem
+		for i := range tv.Recent {
+			if tv.Recent[i].LatestID == "e2" {
+				found = &tv.Recent[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("unresolved router CLI auth error e2 must stay in Recent: recent=%+v quiet=%+v", tv.Recent, tv.Quiet)
+		}
+		if found.Status != "attn" || found.ErrorKind != "auth" {
+			t.Fatalf("unresolved router CLI auth error e2 = %+v, want status=attn error_kind=auth", *found)
+		}
+	})
+
+	t.Run("recovered_by_collie_reply_and_engine_switch", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.nowFn = func() time.Time { return now }
+		sp.st.Entries = append(sp.st.Entries,
+			// 14:38 Codex CLI auth error -> recovered by switching to codex-devinfra + Collie reply.
+			&Entry{
+				ID:     "e4",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   formatRouterCLIAuthNotice("codex"),
+				At:     time.Date(2026, 12, 28, 14, 38, 0, 0, loc),
+			},
+			&Entry{
+				ID:     "e6",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "info",
+				Thread: mainThread,
+				Text:   "Collie 已唤醒（codex-devinfra）",
+				At:     time.Date(2026, 12, 28, 14, 43, 0, 0, loc),
+			},
+			// 18:52 Antigravity CLI auth error -> recovered by subsequent normal Collie reply.
+			&Entry{
+				ID:     "e552",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   formatRouterCLIAuthNotice("antigravity"),
+				At:     time.Date(2026, 12, 28, 18, 52, 0, 0, loc),
+			},
+			&Entry{
+				ID:     "e553",
+				Role:   "user",
+				Thread: mainThread,
+				Text:   "我已登录，重试",
+				At:     time.Date(2026, 12, 28, 18, 53, 0, 0, loc),
+			},
+			&Entry{
+				ID:     "e561",
+				Role:   "collie",
+				Thread: mainThread,
+				Re:     &Quote{Entry: "e553"},
+				Text:   "已恢复正常，当前已切换到 Antigravity 引擎。",
+				At:     time.Date(2026, 12, 28, 18, 56, 0, 0, loc),
+			},
+		)
+		sp.mu.Unlock()
+
+		tv := sp.s.buildTodayView(context.Background(), now, dayStart, dayStart, "2026-12-28")
+		for _, it := range tv.Recent {
+			if it.LatestID == "e4" || it.LatestID == "e552" {
+				t.Fatalf("recovered router auth error %s must NOT stay in Recent/attn: %+v", it.LatestID, it)
+			}
+			if it.Status == "attn" {
+				t.Fatalf("unexpected attn item after recovery: %+v", it)
+			}
+		}
+		quietByID := map[string]todayQuietItem{}
+		for _, q := range tv.Quiet {
+			quietByID[q.ID] = q
+		}
+		for _, id := range []string{"e4", "e552"} {
+			q, ok := quietByID[id]
+			if !ok {
+				t.Fatalf("expected recovered auth error %s to archive into Quiet, got %+v", id, tv.Quiet)
+			}
+			if q.Reason != "已恢复" {
+				t.Fatalf("recovered auth error %s quiet reason = %q, want 已恢复", id, q.Reason)
+			}
+		}
+	})
+
+	t.Run("engine_switch_alone_resolves_old_error_while_new_unresolved_stays_attn", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.nowFn = func() time.Time { return now }
+		sp.routerErr = newCLIAuthRouterError("antigravity", "not logged in")
+		sp.st.Entries = append(sp.st.Entries,
+			&Entry{
+				ID:     "e10",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   formatRouterCLIAuthNotice("codex"),
+				At:     now.Add(-30 * time.Minute),
+			},
+			&Entry{
+				ID:     "e11",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "info",
+				Thread: mainThread,
+				Text:   "Collie 已唤醒（antigravity）",
+				At:     now.Add(-20 * time.Minute),
+			},
+			&Entry{
+				ID:     "e12",
+				Role:   "event",
+				Ref:    routerName,
+				Tone:   "error",
+				Thread: mainThread,
+				Text:   formatRouterCLIAuthNotice("antigravity"),
+				At:     now.Add(-19 * time.Minute),
+			},
+		)
+		sp.mu.Unlock()
+
+		tv := sp.s.buildTodayView(context.Background(), now, dayStart, dayStart, "2026-12-28")
+		recentByLatest := map[string]todayTopicItem{}
+		for _, it := range tv.Recent {
+			recentByLatest[it.LatestID] = it
+		}
+		if _, ok := recentByLatest["e10"]; ok {
+			t.Fatalf("older codex auth error e10 superseded by engine switch must NOT stay in Recent: %+v", recentByLatest["e10"])
+		}
+		e12, ok := recentByLatest["e12"]
+		if !ok || e12.Status != "attn" || e12.ErrorKind != "auth" {
+			t.Fatalf("newer unresolved antigravity auth error e12 must stay in Recent as attn/auth, got %+v", tv.Recent)
+		}
+	})
+}
