@@ -376,7 +376,7 @@ func formatResetPhraseZh(reset quotaResetHint) string {
 		return ""
 	}
 	if reset.IsClock {
-		return "（预计 " + reset.Text + " 重置）"
+		return "（预计 " + reset.Label() + " 重置）"
 	}
 	return "（预计 " + reset.Text + " 后重置）"
 }
@@ -1011,7 +1011,7 @@ func (sp *Super) executeAutoQuotaFallback(
 	nextFB.ToKind = toKind
 	nextFB.ToModel = toModel
 	nextFB.ActivatedAt = now
-	nextFB.ResetHint = reset.Text
+	nextFB.ResetHint = reset.Label()
 	nextFB.AutoSwitchUsed = true
 	nextFB.markExhausted(fromKey)
 

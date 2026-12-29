@@ -6,19 +6,18 @@
   var _npPinJumpTimer = 0;
 
   function pinTimeInfo(iso, grouped) {
-    const d = iso ? new Date(iso) : null;
-    if (!d || Number.isNaN(d.getTime())) return { grp: "earlier", when: "" };
-    const now = new Date(), y = now.getFullYear(), m = now.getMonth(), day = now.getDate();
-    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    const isZh = curLang() === "zh";
-    if (d >= new Date(y, m, day)) return { grp: "today", when: hm };
-    if (d >= new Date(y, m, day - 1)) return { grp: "yday", when: grouped ? hm : tx("notes.pinYesterday") };
-    if (d >= new Date(y, m, day - ((now.getDay() + 6) % 7))) {
-      const wds = isZh ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-      return { grp: "week", when: wds[d.getDay()] };
+    const key = localCalendarDayKey(iso);
+    if (!key) return { grp: "earlier", when: "" };
+    const today = localCalendarDayKey(Date.now()), wd = displayClock.civil(today).getUTCDay();
+    const hm = formatHHMM24(iso);
+    if (key >= today) return { grp: "today", when: hm };
+    if (key === displayClock.shift(today, -1)) return { grp: "yday", when: grouped ? hm : tx("notes.pinYesterday") };
+    if (key >= displayClock.shift(today, -((wd + 6) % 7))) {
+      const days = curLang() === "zh" ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      return { grp: "week", when: days[displayClock.civil(key).getUTCDay()] };
     }
-    const md = `${d.getMonth() + 1}/${d.getDate()}`;
-    return { grp: "earlier", when: d.getFullYear() === y ? md : `${d.getFullYear()}/${md}` };
+    const md = `${+key.slice(5,7)}/${+key.slice(8)}`;
+    return { grp: "earlier", when: today.slice(0,4) === key.slice(0,4) ? md : key.slice(0,4) + "/" + md };
   }
   function notebookPinRowHTML(p, grouped) {
     const rawSum = typeof stripNotebookInternalPrefix === "function" ? stripNotebookInternalPrefix(p.summary) : String(p.summary || "").trim();

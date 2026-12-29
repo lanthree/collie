@@ -200,6 +200,9 @@ var workerRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:429|500|502|503
 type quotaResetHint struct {
 	Text    string
 	IsClock bool // true for wall-clock times ("15:00 UTC"), false for relative durations ("4h 12m")
+	// At is the absolute reset instant for clock hints resolved at detection
+	// time (zero when unresolved); see quota_reset_clock.go.
+	At time.Time `json:",omitzero"`
 }
 
 // strongQuotaExhaustedRe matches unambiguous deterministic quota, usage-window,
@@ -269,14 +272,14 @@ func extractQuotaResetHint(msg string) quotaResetHint {
 		v := strings.TrimSpace(strings.Join(strings.Fields(m[1]), " "))
 		v = strings.TrimRight(v, ".,;。；")
 		if v != "" {
-			return quotaResetHint{Text: clip(v, 36), IsClock: true}
+			return newQuotaResetClockHint(clip(v, 36))
 		}
 	}
 	if m := quotaResetParenAtRe.FindStringSubmatch(s); len(m) > 1 {
 		v := strings.TrimSpace(strings.Join(strings.Fields(m[1]), " "))
 		v = strings.TrimRight(v, ".,;。；")
 		if v != "" {
-			return quotaResetHint{Text: clip(v, 36), IsClock: true}
+			return newQuotaResetClockHint(clip(v, 36))
 		}
 	}
 	return quotaResetHint{}
@@ -332,7 +335,7 @@ func (e *WorkerQuotaExhaustedError) Error() string {
 	}
 	phase := orStr(strings.TrimSpace(e.Phase), "startup")
 	if e.ResetHint.Text != "" {
-		return fmt.Sprintf("%s quota exhausted during %s (resets %s): %s", orStr(e.Kind, "worker"), phase, e.ResetHint.Text, msg)
+		return fmt.Sprintf("%s quota exhausted during %s (resets %s): %s", orStr(e.Kind, "worker"), phase, e.ResetHint.Label(), annotateQuotaResetText(msg, e.ResetHint))
 	}
 	return fmt.Sprintf("%s quota exhausted during %s: %s", orStr(e.Kind, "worker"), phase, msg)
 }
@@ -350,6 +353,9 @@ func workerQuotaTriggerMeta(w *Worker, kind, summary string, reset quotaResetHin
 	}
 	if reset.Text != "" {
 		meta["reset_hint"] = reset.Text
+	}
+	if !reset.At.IsZero() {
+		meta["reset_at"] = reset.Label()
 	}
 	return meta
 }
@@ -585,9 +591,11 @@ func formatQuotaDialogLastError(dlg quotaExhaustedDialog) string {
 	if msg == "" {
 		msg = "Quota limit reached"
 	}
-	if dlg.ResetHint.Text != "" && !strings.Contains(strings.ToLower(msg), strings.ToLower(dlg.ResetHint.Text)) {
+	if dlg.ResetHint.Text != "" && strings.Contains(strings.ToLower(msg), strings.ToLower(dlg.ResetHint.Text)) {
+		msg = annotateQuotaResetText(msg, dlg.ResetHint)
+	} else if dlg.ResetHint.Text != "" {
 		if dlg.ResetHint.IsClock {
-			msg = fmt.Sprintf("%s (resets %s)", msg, dlg.ResetHint.Text)
+			msg = fmt.Sprintf("%s (resets %s)", msg, dlg.ResetHint.Label())
 		} else {
 			msg = fmt.Sprintf("%s (resets in %s)", msg, dlg.ResetHint.Text)
 		}
@@ -600,7 +608,7 @@ func formatWorkerQuotaDialogTrigger(workerName, kind string, dlg quotaExhaustedD
 	resetNote := ""
 	if dlg.ResetHint.Text != "" {
 		if dlg.ResetHint.IsClock {
-			resetNote = " (resets " + dlg.ResetHint.Text + ")"
+			resetNote = " (resets " + dlg.ResetHint.Label() + ")"
 		} else {
 			resetNote = " (resets in " + dlg.ResetHint.Text + ")"
 		}
@@ -818,7 +826,7 @@ func formatWorkerHardQuotaTrigger(workerName, kind, msg string) string {
 	spec := cliAuthSpecFor(kind)
 	resetNote := ""
 	if reset := extractQuotaResetHint(msg); reset.Text != "" {
-		resetNote = " (resets " + reset.Text + ")"
+		resetNote = " (resets " + reset.Label() + ")"
 	}
 	return fmt.Sprintf(
 		"worker %s stopped on an error: hard quota-exhausted 429 (kind=%s, %s%s; non-retryable):\n%s\nSwitch engine or inform human.",
@@ -2103,7 +2111,7 @@ func (sp *Super) failWorkerAPIErrorLocked(w *Worker, errMsg, summary string, ret
 			reset := extractQuotaResetHint(errMsg)
 			resetNote := ""
 			if reset.Text != "" {
-				resetNote = " (resets " + reset.Text + ")"
+				resetNote = " (resets " + reset.Label() + ")"
 			}
 			body = fmt.Sprintf(
 				"worker %s stopped on an error: quota limit reached%s (kind=%s, %s%s; non-retryable):\n%s\nLast:\n%s\nSwitch model/engine or inform human.",
@@ -2224,9 +2232,11 @@ func (sp *Super) failWorkerHardQuotaWithPhase(obs workerObservation, msg, phase 
 		return
 	}
 	wsID, paneID, kind, name := w.WorkspaceID, w.PaneID, w.Kind, w.Name
-	errMsg := fmt.Sprintf("额度已耗尽：%s", clip(msg, 200))
+	reset := extractQuotaResetHint(msg)
+	shownMsg := annotateQuotaResetText(msg, reset)
+	errMsg := fmt.Sprintf("额度已耗尽：%s", clip(shownMsg, 200))
 	if phase == "init" {
-		errMsg = fmt.Sprintf("额度已耗尽（初始化期）：%s", clip(msg, 200))
+		errMsg = fmt.Sprintf("额度已耗尽（初始化期）：%s", clip(shownMsg, 200))
 	}
 	now := sp.now()
 	if !sp.endWorkerLocked(w, workerTransitionHardQuota, paneID, wsID, w.WorkspaceHistory, errMsg, now) {
@@ -2234,7 +2244,6 @@ func (sp *Super) failWorkerHardQuotaWithPhase(obs workerObservation, msg, phase 
 		return
 	}
 	delete(sp.workerLastPrompts, name)
-	reset := extractQuotaResetHint(msg)
 	sp.ingestLocked("worker", w.Thread, name, formatWorkerHardQuotaTrigger(name, kind, msg), "", "", name,
 		workerQuotaTriggerMeta(w, kind, errMsg, reset, phase))
 	sp.changedLocked()

@@ -51,7 +51,7 @@ window.__collieRegisterPanels = function(__H) {
     waitForNodesReconnect, when, workerDisplayName, workerLabelOf, workerStatus,
     allKnownEntries, cleanNotebookTitle, cleanSourceBadgeLabel, cleanTopicText, entryIdNum,
     resolveEntrySourceBadge,
-    formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
+    displayClock, changeDisplayZone, formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
     highlightTermsHTML, inPlaceReplySummaryText, isPendingChatDelete, localCalendarDayKey,
     normalizeTopicKey, parseTaskStatusPrefix, resolveVisibleEntryId, sepTime,
     splitUserAttachmentBlock, toValidTs, ICON_TOPIC_PIN_FILLED,
@@ -9234,9 +9234,9 @@ window.__collieRegisterPanels = function(__H) {
   const kbNum = (n) => (n / 1024).toFixed(1);
   const kbCap = (n) => (n % 1024 === 0 ? String(n / 1024) : (n / 1024).toFixed(1)) + " KB";
   const dayTime = (t) => {
-    const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
-    const hm = d.toTimeString().slice(0, 5);
-    return d.toDateString() === today ? tx("common.todayTime", "今天 {hm}", { hm }) : d.toDateString() === tmr ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
+    const key = localCalendarDayKey(t); if (!key) return "";
+    const today = localCalendarDayKey(Date.now()), hm = formatHHMM24(t);
+    return key === today ? tx("common.todayTime", "今天 {hm}", { hm }) : key === displayClock.shift(today, 1) ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: +key.slice(5,7), d: +key.slice(8), hm });
   };
 
   function clearMemoryHighlights() {
@@ -9693,20 +9693,20 @@ window.__collieRegisterPanels = function(__H) {
   function resolveDoneDate(f) {
     if (f?.mod) {
       const d = new Date(f.mod);
-      if (!Number.isNaN(d.getTime())) return d;
+      if (!Number.isNaN(d.getTime())) return displayClock.civil(localCalendarDayKey(d));
     }
     const m = String(f?.name || "").match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})/);
     if (m) {
-      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      const d = displayClock.civil(`${m[1]}-${m[2]}-${m[3]}`);
       if (!Number.isNaN(d.getTime())) return d;
     }
     return null;
   }
   function bucketDoneMemoryItems(items, nowDate = new Date()) {
     const now = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate : new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const nowY = now.getFullYear();
-    const nowM = now.getMonth();
+    const todayStart = displayClock.civil(localCalendarDayKey(now));
+    const nowY = todayStart.getUTCFullYear();
+    const nowM = todayStart.getUTCMonth();
     const map = new Map();
     const list = [];
     for (const item of items || []) {
@@ -9714,15 +9714,15 @@ window.__collieRegisterPanels = function(__H) {
       const d = resolveDoneDate(f);
       let key = "done:unknown", label = tx("mem.bucketEarlier", "更早"), kind = "month";
       if (d) {
-        const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
-        const itemDay = new Date(y, m, day);
+        const y = d.getUTCFullYear(), m = d.getUTCMonth(), day = d.getUTCDate();
+        const itemDay = d;
         const diffDays = Math.round((todayStart - itemDay) / 86400000);
         if (diffDays < 7) {
           kind = "day";
           key = `done:day:${y}-${pad2(m + 1)}-${pad2(day)}`;
           if (diffDays <= 0) label = tx("mem.bucketToday", "今天");
           else if (diffDays === 1) label = tx("mem.bucketYesterday", "昨天");
-          else label = `${pad2(m + 1)}-${pad2(day)} ${doneWeekday(d.getDay())}`;
+          else label = `${pad2(m + 1)}-${pad2(day)} ${doneWeekday(d.getUTCDay())}`;
         } else if (y === nowY && m === nowM) {
           kind = "week";
           const weekIdx = Math.floor((day - 1) / 7) + 1;
@@ -11725,7 +11725,16 @@ window.__collieRegisterPanels = function(__H) {
       default: return spec;
     }
   }
-  const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  let timerClockSeq = 0;
+  async function suggestHubClock(which, form) {
+    const seq = ++timerClockSeq, before = form.at.value;
+    try {
+      const data = await api("/api/super/timers?clock=" + which);
+      if (seq !== timerClockSeq || !timerModal.open) return;
+      if (data.zone) setText($("#tm-hub-clock"), tx("tz.hubClock", "", { zone: data.zone }));
+      if (form.at.value === before && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(data.at || "")) {form.at.value = data.at; syncTimerForm(form);}
+    } catch { /* Keep manual Hub-wall input available when offline. */ }
+  }
   // The spec the timer form describes, or an error to show.
   function timerSpec(f) {
     const mode = f.dataset.mode, clock = f.clock.value;
@@ -11744,7 +11753,7 @@ window.__collieRegisterPanels = function(__H) {
     }
     const at = f.at.value;
     if (!at) return { err: tx("timer.errAt", "选一个日期和时间") };
-      if (new Date(at) <= new Date()) return { err: tx("timer.errPast", "这个时间已经过去了") };
+    // Only the executing Hub can validate this civil time against its clock.
     return { spec: `at ${at.replace("T", " ")}` };
   }
   function syncTimerForm(f) {
@@ -11776,13 +11785,13 @@ window.__collieRegisterPanels = function(__H) {
   }
   function openTimerModal() {
     if (!timerModal || !timerForm) return;
-    const soon = new Date(Date.now() + 60 * 60 * 1000); soon.setMinutes(0, 0, 0);
+    setText($("#tm-hub-clock"), "");
     timerForm.reset();
     timerForm.dataset.mode = "weekdays";
     timerForm.clock.value = "09:00";
     timerForm.every_n.value = "2";
     timerForm.every_u.value = "h";
-    timerForm.at.value = localStamp(soon);
+    timerForm.at.value = "";
     timerForm.text.value = "";
     timerForm.querySelectorAll(".tm-days button").forEach((b, i) => b.classList.toggle("on", i === 0));
     const liveWorkers = (__S.sup.workers || []).filter((w) => !w.ended);
@@ -11798,6 +11807,7 @@ window.__collieRegisterPanels = function(__H) {
     syncTimerForm(timerForm);
     timerModal.removeAttribute("data-closing");
     if (!timerModal.open) timerModal.showModal();
+    suggestHubClock("60", timerForm);
     const tmBody = timerModal.querySelector(".tm-sheet-body");
     if (tmBody) tmBody.scrollTop = 0;
   }
@@ -11857,10 +11867,7 @@ window.__collieRegisterPanels = function(__H) {
       if (b.dataset.mode) timerForm.dataset.mode = b.dataset.mode;
       if (b.dataset.day) b.classList.toggle("on");
       if (b.dataset.at) {
-        let d = new Date();
-        if (b.dataset.at === "am") { d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); }
-        else d = new Date(d.getTime() + +b.dataset.at * 60000);
-        timerForm.at.value = localStamp(d);
+        suggestHubClock(b.dataset.at, timerForm);
       }
       syncTimerForm(timerForm);
     });
@@ -11875,7 +11882,7 @@ window.__collieRegisterPanels = function(__H) {
       const btn = $("#tm-modal-submit");
       if (btn) btn.disabled = true;
       try {
-        await api("/api/super/timers", { body: { spec: r.spec, text, target: timerForm.target.value, owner: "you" } });
+        await api("/api/super/timers", { body: { spec: r.spec, require_future: true, text, target: timerForm.target.value, owner: "you" } });
         toast(tx("timer.addedToast", "已添加：{spec}", { spec: describeSpec(r.spec) }));
         await closeTimerModal("ok");
         loadAuto();
@@ -11905,12 +11912,9 @@ window.__collieRegisterPanels = function(__H) {
       : (k || tx("timer.runSt.silent", "静默"));
   }
   function formatTimerRunClock(iso) {
-    const d = iso ? new Date(iso) : null;
-    if (!d || isNaN(d.getTime())) return "";
-    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    const now = new Date();
-    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-    return sameDay ? hm : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+    const key = localCalendarDayKey(iso); if (!key) return "";
+    const hm = formatHHMM24(iso);
+    return key === localCalendarDayKey(Date.now()) ? hm : `${key.slice(5)} ${hm}`;
   }
   function renderTimerRunsHTML(runs, key) {
     if (!Array.isArray(runs) || runs.length === 0) return "";
@@ -12249,7 +12253,7 @@ window.__collieRegisterPanels = function(__H) {
     const wrRuns = renderTimerRunsHTML(routineRunsMap?.weekly_review, "routine:weekly_review");
     const sfRuns = renderTimerRunsHTML(routineRunsMap?.stale_follow, "routine:stale_follow");
     const pcRuns = renderTimerRunsHTML(routineRunsMap?.proactive_checkin, "routine:proactive_checkin");
-    const rowsHTML = `<div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
+    const rowsHTML = `<p class="muted">${esc(tx("tz.execution"))}</p><div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
         <div class="set-routine-row${mb.enabled ? " is-on" : ""}${mbRuns ? " has-runs" : ""}">
           <div class="set-routine-copy">
             <label class="set-routine-title" for="routine-morning-enabled">${esc(tx("set.morningTitle", "每日晨报"))}</label>
@@ -13207,7 +13211,7 @@ window.__collieRegisterPanels = function(__H) {
         <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
         <div class="set-grid">
           <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${(() => { const cur = s.rotate_pct || 75; const opts = [50, 60, 70, 75, 80]; if (cur > 0 && !opts.includes(cur)) { opts.push(cur); opts.sort((a, b) => a - b); } opts.push(-1); return opts.map((p) => `<option value="${p}" ${cur === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join(""); })()}</select><small>${esc(tx("set.rotateHelp", "窗口大小按当前模型动态计算"))}</small></label>
-          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
+          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))} · ${esc(tx("tz.execution"))}</small></label>
         </div>
         <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒、主动参谋已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
         <div class="set-mem-io">
@@ -13840,7 +13844,8 @@ window.__collieRegisterPanels = function(__H) {
   function memZipStamp() {
     const d = new Date();
     const p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    const parts = displayClock.parts(+d);
+    return `${parts.ymd.replace(/-/g, "")}-${parts.hm.replace(":", "")}${p(d.getUTCSeconds())}`;
   }
   async function exportMemoryZipUI(btn) {
     if (!btn || btn.disabled) return;
@@ -14334,7 +14339,7 @@ window.__collieRegisterPanels = function(__H) {
     const machines = (__S.state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: __S.state.ok }]);
     const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     return [
-      curLang(), __S.prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), prefs.phrasePack(), prefs.phraseCustom(), __S.mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      curLang(), __S.prefsTab, langPref, displayClock.zone, store.get("displayZone", ""), prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), prefs.phrasePack(), prefs.phraseCustom(), __S.mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
       `del:${delegateDecisionPrefSig()}`,
       `dbar:${composerDispatchBarEnabled() ? 1 : 0}`,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
@@ -14472,9 +14477,12 @@ window.__collieRegisterPanels = function(__H) {
     const delPlaceholder = tx("prefs.delegateLabelPlaceholder", "{def}（如：从第一性原理出发）", { def: delDefault });
     const delLabelRowHtml = delEnabled ? `<div class="pref pref-delegate-label"><div class="pl"><label for="prefs-delegate-label"><b>${esc(tx("prefs.delegateLabel", "委托键文案"))}</b></label><small>${esc(tx("prefs.delegateLabelSub", "留空自动回退默认「{def}」，跨设备同步，最多 {max} 字", { def: delDefault, max: DELEGATE_DECISION_MAX_RUNES }))}</small></div><div class="prefs-delegate-ctl"><div class="prefs-delegate-row"><input type="text" id="prefs-delegate-label" class="prefs-delegate-input" maxlength="48" autocomplete="off" placeholder="${esc(delPlaceholder)}" value="${esc(delCustom)}"><span class="prefs-delegate-cnt" id="prefs-delegate-cnt">${runeCount(delCustom)}/${DELEGATE_DECISION_MAX_RUNES}</span><button type="button" class="btn small primary prefs-delegate-save" data-delegate-act="save-label">${esc(tx("prefs.delegateLabelSave", "保存"))}</button></div><div class="prefs-delegate-err" id="prefs-delegate-err" role="alert"></div></div></div>` : "";
     const dispatchBarOn = composerDispatchBarEnabled();
+    const savedZone = displayClock.canonical(store.get("displayZone", ""));
+    const zoneControl = `<div class="pref pref-tz"><div class="pl"><label for="display-zone"><b>${esc(tx("tz.label"))}</b></label><small>${esc(tx(savedZone ? "tz.manual" : "tz.auto", "", { zone: displayClock.zone }))}</small></div><div class="tz-ctl"><div class="tz-combo" data-tz-combo><input id="display-zone" class="tz-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="display-zone-list" aria-haspopup="listbox" placeholder="${esc(displayClock.system())}" value="${esc(savedZone)}" autocomplete="off" spellcheck="false"><button type="button" class="tz-toggle" data-zone-toggle tabindex="-1" aria-label="${esc(tx("tz.toggleAria", "展开时区列表"))}" aria-expanded="false" aria-controls="display-zone-list"><svg class="tz-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div class="tz-list" id="display-zone-list" role="listbox" hidden></div></div><button type="button" class="btn small" data-zone-save>${esc(tx("common.save"))}</button><button type="button" class="btn small ghost" data-zone-auto>${esc(tx("tz.follow"))}</button></div></div>`;
     const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
+        ${zoneControl}
         ${row(esc(tx("prefs.lang", "语言")), esc(tx("prefs.langSub", "自动时跟随系统语言，切换后立即生效")), langSeg(langPref))}
         ${row(esc(tx("prefs.theme", "主题")), esc(tx("prefs.themeSub", "跟随系统时，设备切到深色模式这里也跟着变")), seg("theme", prefs.theme(), [["system", `<span class="theme-swatch system"></span>${esc(tx("prefs.themeSystem", "跟随系统"))}`], ["light", `<span class="theme-swatch light"></span>${esc(tx("prefs.themeLight", "浅色"))}`], ["dark", `<span class="theme-swatch dark"></span>${esc(tx("prefs.themeDark", "深色"))}`]]))}
         <div class="pref pref-coat"><div class="pl"><b>${esc(tx("prefs.coat", "毛色主题"))}</b><small>${esc(tx("prefs.coatSub", "微调纸底、气泡、边框与点缀色，浅色与深色模式自动配套"))}</small></div>${coatPick(prefs.coat())}</div>
@@ -14583,6 +14591,33 @@ window.__collieRegisterPanels = function(__H) {
         __S.phraseCustomPendingVal = null;
         void syncUIPrefsPatch({ phrase_custom: example }, { silent: true });
       }
+      return;
+    }
+    if (e.target?.id === "display-zone") {
+      const list = $("#display-zone-list");
+      if (list && list.hidden) {
+        const val = e.target.value.trim();
+        openDisplayZoneList({ showAll: !val || !!displayClock.canonical(val) });
+      }
+      return;
+    }
+    if (e.target.closest?.("[data-zone-toggle]")) {
+      toggleDisplayZoneList();
+      return;
+    }
+    const tzOpt = e.target.closest?.(".tz-opt[data-zone]");
+    if (tzOpt) {
+      const input = $("#display-zone");
+      if (input) {
+        input.value = tzOpt.dataset.zone || "";
+        input.focus?.();
+      }
+      closeDisplayZoneList();
+      return;
+    }
+    if (e.target.closest?.("[data-zone-auto], [data-zone-save]")) {
+      closeDisplayZoneList();
+      saveDisplayZoneFromInput(!!e.target.closest("[data-zone-auto]"));
       return;
     }
     const phraseBtn = e.target.closest?.('.phrase-pick[data-pref="phrasePack"] button');
@@ -14720,9 +14755,124 @@ window.__collieRegisterPanels = function(__H) {
       void saveDelegateDecisionLabel(inp?.value || "", { explicit: true });
     }
   });
+  let tzActiveIdx = -1;
+  let tzFilteredZones = [];
+  function getDisplayZoneOptions() {
+    return [...new Set(["UTC", displayClock.system(), ...(globalThis.Intl?.supportedValuesOf?.("timeZone") || [])])];
+  }
+  function filterDisplayZones(query) {
+    const all = getDisplayZoneOptions();
+    const q = String(query || "").trim().toLowerCase().replace(/\s+/g, "_");
+    if (!q) return all;
+    const exact = [], starts = [], segStarts = [], rest = [];
+    for (const z of all) {
+      const zl = z.toLowerCase();
+      if (zl === q) exact.push(z);
+      else if (zl.startsWith(q)) starts.push(z);
+      else if (zl.includes("/" + q) || zl.includes("_" + q)) segStarts.push(z);
+      else if (zl.includes(q)) rest.push(z);
+    }
+    return [...exact, ...starts, ...segStarts, ...rest];
+  }
+  function setDisplayZoneExpanded(open) {
+    const input = $("#display-zone");
+    const toggle = $("#prefs-body")?.querySelector?.("[data-zone-toggle]");
+    const list = $("#display-zone-list");
+    if (input) {
+      input.setAttribute("aria-expanded", open ? "true" : "false");
+      if (!open) input.removeAttribute("aria-activedescendant");
+    }
+    if (toggle) toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (list) list.hidden = !open;
+  }
+  function closeDisplayZoneList() {
+    tzActiveIdx = -1;
+    setDisplayZoneExpanded(false);
+  }
+  function setDisplayZoneActive(idx, { scroll = true } = {}) {
+    const list = $("#display-zone-list");
+    const input = $("#display-zone");
+    if (!list || !tzFilteredZones.length) { tzActiveIdx = -1; return; }
+    const n = tzFilteredZones.length;
+    tzActiveIdx = ((idx % n) + n) % n;
+    const opts = list.querySelectorAll(".tz-opt");
+    opts.forEach((el, i) => {
+      const on = i === tzActiveIdx;
+      el.classList.toggle("is-active", on);
+      el.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const cur = opts[tzActiveIdx];
+    if (cur && input) input.setAttribute("aria-activedescendant", cur.id);
+    if (cur && scroll) cur.scrollIntoView?.({ block: "nearest" });
+  }
+  function openDisplayZoneList({ showAll = false } = {}) {
+    const input = $("#display-zone");
+    const list = $("#display-zone-list");
+    if (!input || !list) return;
+    const curZone = displayClock.canonical(input.value.trim()) || displayClock.zone;
+    const query = showAll ? "" : input.value.trim();
+    tzFilteredZones = filterDisplayZones(query);
+    if (!tzFilteredZones.length) {
+      list.innerHTML = `<div class="tz-empty" role="status">${esc(tx("tz.noMatch", "无匹配时区"))}</div>`;
+      tzActiveIdx = -1;
+      setDisplayZoneExpanded(true);
+      return;
+    }
+    list.innerHTML = tzFilteredZones.map((z, i) => {
+      const sel = z === curZone;
+      return `<button type="button" class="tz-opt${sel ? " is-selected" : ""}" id="tz-opt-${i}" role="option" aria-selected="${sel ? "true" : "false"}" data-zone="${esc(z)}" tabindex="-1"><span class="tz-opt-label">${esc(z)}</span><svg class="tz-opt-ck" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+    }).join("");
+    setDisplayZoneExpanded(true);
+    const selIdx = tzFilteredZones.indexOf(curZone);
+    if (showAll && selIdx >= 0) {
+      setDisplayZoneActive(selIdx, { scroll: true });
+    } else {
+      setDisplayZoneActive(0, { scroll: true });
+    }
+  }
+  function toggleDisplayZoneList() {
+    const list = $("#display-zone-list");
+    const input = $("#display-zone");
+    if (!list) return;
+    if (!list.hidden) {
+      closeDisplayZoneList();
+    } else {
+      openDisplayZoneList({ showAll: true });
+      input?.focus?.();
+    }
+  }
+  function saveDisplayZoneFromInput(auto = false) {
+    const input = $("#display-zone");
+    const raw = auto ? "" : (input?.value || "").trim();
+    const zone = raw && displayClock.canonical(raw);
+    if (raw && !zone) { toast(tx("tz.invalid"), "attn"); input?.focus?.(); return; }
+    changeDisplayZone(zone);
+    renderPrefs();
+  }
+  $("#prefs-body")?.addEventListener("mousedown", (e) => {
+    if (e.target.closest?.(".tz-opt, [data-zone-toggle]")) e.preventDefault();
+  });
+  $("#prefs-body")?.addEventListener("focusin", (e) => {
+    if (e.target?.id === "display-zone") {
+      const val = e.target.value.trim();
+      const isExact = !val || !!displayClock.canonical(val);
+      openDisplayZoneList({ showAll: isExact });
+    }
+  });
+  document.addEventListener("mousedown", (e) => {
+    const list = $("#display-zone-list");
+    if (list && !list.hidden && !e.target.closest?.("[data-tz-combo]")) {
+      closeDisplayZoneList();
+    }
+  });
+
   $("#prefs-body")?.addEventListener("input", (e) => {
     const input = e.target;
     if (!input) return;
+    if (input.id === "display-zone") {
+      openDisplayZoneList({ showAll: false });
+      return;
+    }
     if (input.id === "prefs-phrase-custom") {
       const val = normalizeThinkingPhraseRaw(input.value);
       if (input.value !== val) input.value = val;
@@ -14745,6 +14895,42 @@ window.__collieRegisterPanels = function(__H) {
     if (errEl && v.ok) errEl.textContent = "";
   });
   $("#prefs-body")?.addEventListener("keydown", (e) => {
+    if (e.target?.id === "display-zone") {
+      const list = $("#display-zone-list");
+      const open = !!(list && !list.hidden);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!open) openDisplayZoneList({ showAll: !e.target.value.trim() || !!displayClock.canonical(e.target.value.trim()) });
+        else if (tzFilteredZones.length) setDisplayZoneActive(tzActiveIdx + 1);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!open) openDisplayZoneList({ showAll: !e.target.value.trim() || !!displayClock.canonical(e.target.value.trim()) });
+        else if (tzFilteredZones.length) setDisplayZoneActive(tzActiveIdx - 1);
+        return;
+      }
+      if (e.key === "Escape") {
+        if (open) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeDisplayZoneList();
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        if (open && tzActiveIdx >= 0 && tzFilteredZones[tzActiveIdx]) {
+          e.target.value = tzFilteredZones[tzActiveIdx];
+          closeDisplayZoneList();
+        } else {
+          closeDisplayZoneList();
+          saveDisplayZoneFromInput(false);
+        }
+        return;
+      }
+      return;
+    }
     if (e.target?.id !== "prefs-delegate-label") return;
     if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
@@ -14763,6 +14949,11 @@ window.__collieRegisterPanels = function(__H) {
     }
   });
   $("#prefs-body")?.addEventListener("focusout", (e) => {
+    if (e.target?.id === "display-zone") {
+      const next = e.relatedTarget;
+      if (!next || !next.closest?.("[data-tz-combo]")) closeDisplayZoneList();
+      return;
+    }
     if (e.target?.id === "prefs-phrase-custom") {
       flushPhraseCustomHubSync();
     }

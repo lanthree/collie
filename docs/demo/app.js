@@ -171,16 +171,100 @@
   const curLang = () => (window.CollieI18n ? window.CollieI18n.getLang() : "zh");
   const curLocale = () => (window.CollieI18n ? window.CollieI18n.locale() : "zh-CN");
   const locInt = (s) => (window.CollieI18n?.localizeIntegrationField ? window.CollieI18n.localizeIntegrationField(s) : String(s ?? ""));
-  const locEv = (s) => (window.CollieI18n?.localizeEventText ? window.CollieI18n.localizeEventText(s) : String(s ?? ""));
+  const locEv = (s) => localizeResetText(window.CollieI18n?.localizeEventText ? window.CollieI18n.localizeEventText(s) : String(s ?? ""));
+  // <quota-reset-localize>
+  // The Hub resolves CLI quota reset clocks (printed in the Hub host's zone, unlabeled) into UTC instants:
+  // "resets 2026-12-29T07:23:00Z" / "（预计 2026-12-29T07:23:00Z 重置）". Render them in the display zone with
+  // an explicit zone label and a countdown, e.g. "resets 15:23 GMT+8 · in 41m".
+  const RESET_INSTANT_RE = /(\bresets?\s+(?:at\s+)?|预计\s*)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)/gi;
+  const _resetFmtCache = new Map();
+  function localizeResetInstants(text, opts = {}) {
+    const s = String(text ?? "");
+    if (!s || !/\dZ/.test(s)) return s;
+    const zone = opts.zone || "UTC";
+    const zh = opts.lang === "zh";
+    const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+    let fmt = _resetFmtCache.get(zone);
+    if (!fmt) {
+      try {
+        fmt = new Intl.DateTimeFormat("en-US", { timeZone: zone, calendar: "gregory", numberingSystem: "latn", hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
+      } catch { return s; }
+      if (_resetFmtCache.size > 32) _resetFmtCache.clear();
+      _resetFmtCache.set(zone, fmt);
+    }
+    const parts = (t) => { const o = {}; for (const p of fmt.formatToParts(t)) if (p.type !== "literal") o[p.type] = p.value; return o; };
+    return s.replace(RESET_INSTANT_RE, (all, lead, iso) => {
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return all;
+      const a = parts(ms), b = parts(now);
+      const sameDay = a.year === b.year && a.month === b.month && a.day === b.day;
+      const clock = `${sameDay ? "" : `${a.month}/${a.day} `}${a.hour}:${a.minute} ${a.timeZoneName || zone}`;
+      const mins = Math.ceil((ms - now) / 60000);
+      let rel;
+      if (mins <= 0) rel = zh ? "已过" : "passed";
+      else if (mins < 60) rel = zh ? `${mins} 分钟后` : `in ${mins}m`;
+      else {
+        const h = Math.floor(mins / 60), m = mins % 60;
+        rel = zh ? `${h} 小时${m ? ` ${m} 分钟` : ""}后` : `in ${h}h${m ? ` ${m}m` : ""}`;
+      }
+      return `${lead}${clock} · ${rel}`;
+    });
+  }
+  // </quota-reset-localize>
+  function localizeResetText(s) {
+    return localizeResetInstants(s, { zone: displayClock.zone, lang: curLang() });
+  }
+  // Presentation only. An instant, a civil date and a timer's wall clock are distinct.
+  const displayClock = (() => {
+    function canonical(raw) {
+      if (typeof raw !== "string" || !/^[A-Za-z][A-Za-z0-9_+./-]{0,79}$/.test(raw) || raw.includes("..")) return "";
+      try { return new Intl.DateTimeFormat("en", { timeZone: raw }).resolvedOptions().timeZone; } catch { return ""; }
+    }
+    function system() { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } }
+    let zone, fmt; const minutes = new Map();
+    function refresh() {
+      const next = canonical(store.get("displayZone", null)) || system();
+      if (next === zone) return false;
+      zone = next; minutes.clear();
+      fmt = typeof Intl === "undefined" ? null : new Intl.DateTimeFormat("en-CA", { timeZone: zone, calendar: "gregory", numberingSystem: "latn", hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+      return true;
+    }
+    refresh();
+    function parts(t) {
+      const ms = typeof t === "number" ? t : +new Date(t);
+      if (!Number.isFinite(ms)) return null;
+      const key = Math.floor(ms / 60000);
+      let v = minutes.get(key);
+      if (!v) {
+        if (!fmt?.formatToParts) { const iso = new Date(ms).toISOString(); return { ymd: iso.slice(0,10), hm: iso.slice(11,16) }; }
+        const obj = {}; for (const part of fmt.formatToParts(ms)) if (part.type !== "literal") obj[part.type] = part.value;
+        v = { ymd: `${obj.year}-${obj.month}-${obj.day}`, hm: `${obj.hour}:${obj.minute}` };
+        if (minutes.size >= 4096) minutes.clear(); minutes.set(key, v);
+      }
+      return v;
+    }
+    // UTC here is just a DST-independent carrier for civil arithmetic, not the display zone.
+    function civil(key) { return new Date(key + "T00:00:00Z"); }
+    function shift(key, n) { const d = civil(key); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+    function nextDay(t) {
+      const key = parts(t).ymd; let lo = Math.floor(t / 60000), hi = lo + 36 * 60;
+      while (hi - lo > 1) { const mid = Math.floor((lo + hi) / 2); if (parts(mid * 60000).ymd === key) lo = mid; else hi = mid; }
+      return hi * 60000;
+    }
+    function tooltip(t) { if (typeof t === "string" && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(t)) return t; return toValidTs(t) ? `${fullTime(t)} (${zone})` : ""; }
+    return { canonical, system, refresh, parts, civil, shift, nextDay, tooltip, get zone() { return zone; } };
+  })();
+  displayClock.localizeResets = localizeResetText;
+  window.CollieDisplayTime = displayClock;
   let FMT_HHMM = null, FMT_MD = null, FMT_FULL = null;
   const _hhmmCache = new Map();
   const _fullTimeCache = new Map();
   const _mdCache = new Map();
   function rebuildTimeFormatters() {
     const loc = curLocale();
-    FMT_HHMM = typeof Intl !== "undefined" ? new Intl.DateTimeFormat(loc, { hour: "2-digit", minute: "2-digit", hour12: false }) : null;
-    FMT_MD = typeof Intl !== "undefined" ? new Intl.DateTimeFormat(loc, { month: "numeric", day: "numeric" }) : null;
-    FMT_FULL = typeof Intl !== "undefined" ? new Intl.DateTimeFormat(loc, { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : null;
+    FMT_HHMM = typeof Intl !== "undefined" ? new Intl.DateTimeFormat(loc, { timeZone: displayClock.zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : null;
+    FMT_MD = typeof Intl !== "undefined" ? new Intl.DateTimeFormat(loc, { timeZone: displayClock.zone, month: "numeric", day: "numeric" }) : null;
+    FMT_FULL = typeof Intl !== "undefined" ? new Intl.DateTimeFormat(loc, { timeZone: displayClock.zone, year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : null;
     _hhmmCache.clear();
     _fullTimeCache.clear();
     _mdCache.clear();
@@ -310,6 +394,7 @@
   var superPeersFetchSeq = 0;
   function clearSuperPeersCaches() {
     superPeersCache = null;
+    superPeersInflight = null;
     superPeersFetchedAt = 0;
     superPeersFetchSeq++;
     apiEtags.delete("peers");
@@ -327,6 +412,7 @@
     if (useEtag && !superPeersCache) apiEtags.delete("peers");
     const seq = ++superPeersFetchSeq;
     const p = api("/api/super/peers", useEtag ? { etagKey: "peers" } : undefined).then((pr) => {
+      if (seq !== superPeersFetchSeq) return null;
       if (pr?._notModified) {
         if (superPeersCache) {
           if (seq === superPeersFetchSeq) superPeersFetchedAt = Date.now();
@@ -551,19 +637,15 @@
     } catch {}
   }
 
-  let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _todayYear = 0, _dayStamp = "";
+  let _dayBoundsAt = 0, _tomorrowStart = 0, _dayStamp = "", _todayKey = "", _yesterdayKey = "";
   function pad2(n) { return String(n).padStart(2, "0"); }
   function dayBounds() {
     const now = Date.now();
-    if (now < _todayStart || now >= _tomorrowStart || now - _dayBoundsAt > 30000 || now < _dayBoundsAt || !_todayStart) {
-      const d = new Date(now);
-      const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
-      _todayYear = y;
-      _todayStart = new Date(y, m, day).getTime();
-      _yestStart = new Date(y, m, day - 1).getTime();
-      _tomorrowStart = new Date(y, m, day + 1).getTime();
-      _dayBoundsAt = now;
-      _dayStamp = `${y}-${m}-${day}`;
+    if (now < _dayBoundsAt || now >= _tomorrowStart || !_dayStamp) {
+      _dayBoundsAt = now; _todayKey = displayClock.parts(now).ymd;
+      _yesterdayKey = displayClock.shift(_todayKey, -1);
+      _dayStamp = displayClock.zone + ":" + _todayKey;
+      _tomorrowStart = displayClock.nextDay(now);
     }
     return _dayStamp;
   }
@@ -572,31 +654,14 @@
     const ms = typeof t === "number" ? t : (t instanceof Date ? t.getTime() : Date.parse(String(t)));
     return Number.isFinite(ms) && ms > 0 ? ms : 0;
   }
-  function formatHHMM24(t) {
-    const ms = toValidTs(t);
-    if (!ms) return "";
-    const d = new Date(ms);
-    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  }
-  function localCalendarDayKey(t) {
-    const ms = toValidTs(t);
-    if (!ms) return "";
-    const d = new Date(ms);
-    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-  }
+  function formatHHMM24(t) { const ms = toValidTs(t); return ms ? displayClock.parts(ms).hm : ""; }
+  function localCalendarDayKey(t) { const ms = toValidTs(t); return ms ? displayClock.parts(ms).ymd : ""; }
   function formatSubtleDayLabel(t, opts = null) {
-    const ms = toValidTs(t);
-    if (!ms) return "";
+    const key = localCalendarDayKey(t); if (!key) return "";
     dayBounds();
-    if (ms >= _todayStart && ms < _tomorrowStart) {
-      return opts && opts.hideToday ? "" : tx("mem.bucketToday", "今天");
-    }
-    if (ms >= _yestStart && ms < _todayStart) {
-      return tx("mem.bucketYesterday", "昨天");
-    }
-    const d = new Date(ms);
-    const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-    return d.getFullYear() === _todayYear ? md : `${d.getFullYear()}-${md}`;
+    if (key === _todayKey) return opts?.hideToday ? "" : tx("mem.bucketToday", "今天");
+    if (key === _yesterdayKey) return tx("mem.bucketYesterday", "昨天");
+    return key.slice(0, 4) === _todayKey.slice(0, 4) ? key.slice(5) : key;
   }
   function formatCompactElapsed(startedAt, nowMs) {
     const ms = toValidTs(startedAt);
@@ -634,24 +699,18 @@
     if (!Number.isFinite(ms)) return "";
     dayBounds();
     const hm = hhmm(ms);
-    if (ms >= _todayStart && ms < _tomorrowStart) return hm;
-    if (ms >= _yestStart && ms < _todayStart) return tx("common.yesterdayTime", "昨天 {hm}", { hm });
-    const d = new Date(ms);
-    return tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
+    const key = localCalendarDayKey(ms);
+    if (key === _todayKey) return hm;
+    if (key === _yesterdayKey) return tx("common.yesterdayTime", "昨天 {hm}", { hm });
+    return tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: +key.slice(5, 7), d: +key.slice(8), hm });
   };
-  // Local YYYY-MM-DD key & minimal cross-day divider label (今天 / 昨天 / M月D日).
-  const localDayKey = (ms) => {
-    const d = new Date(ms);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  };
+  const localDayKey = localCalendarDayKey;
   const daySepLabel = (t) => {
-    const ms = typeof t === "number" ? t : +new Date(t);
-    if (!Number.isFinite(ms)) return "";
+    const key = localCalendarDayKey(t); if (!key) return "";
     dayBounds();
-    if (ms >= _todayStart && ms < _tomorrowStart) return tx("mem.bucketToday", "今天");
-    if (ms >= _yestStart && ms < _todayStart) return tx("mem.bucketYesterday", "昨天");
-    const d = new Date(ms);
-    return tx("collie.daySepMonthDay", "{m}月{d}日", { m: d.getMonth() + 1, d: d.getDate() });
+    if (key === _todayKey) return tx("mem.bucketToday", "今天");
+    if (key === _yesterdayKey) return tx("mem.bucketYesterday", "昨天");
+    return tx("collie.daySepMonthDay", "{m}月{d}日", { m: +key.slice(5, 7), d: +key.slice(8) });
   };
   const fullTime = (t) => {
     const ms = typeof t === "number" ? t : +new Date(t);
@@ -670,8 +729,8 @@
     const ms = typeof t === "number" ? t : +new Date(t);
     if (!Number.isFinite(ms)) return "";
     dayBounds();
-    if (ms >= _todayStart && ms < _tomorrowStart) return hhmm(ms);
-    const day = Math.floor(ms / 86400000);
+    const day = localCalendarDayKey(ms);
+    if (day === _todayKey) return hhmm(ms);
     let mdStr = _mdCache.get(day);
     if (mdStr === undefined) {
       const d = new Date(ms);
@@ -1861,6 +1920,8 @@
     if (opts.headers && typeof opts.headers === "object") {
       Object.assign(headers, opts.headers);
     }
+    // Only read models whose backend can re-bucket timestamps. Never send this to scheduling writes.
+    if (method === "GET" && /^\/api\/super\/(?:today|notebook|peers)(?:\?|$)/.test(path)) headers["X-Collie-Display-Zone"] = displayClock.zone;
     if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
     const etagKey = !r.hub && method === "GET" && opts.etagKey ? String(opts.etagKey) : "";
     const snapKind = snapshotKindForApi(path, method, !!r.hub, etagKey);
@@ -2012,7 +2073,7 @@
       attachSnapshotRestResponse(snapTicket, data, res.headers?.get?.("ETag") || "");
     } else if (etagKey) {
       const et = res.headers?.get?.("ETag");
-      if (et) apiEtags.set(etagKey, et);
+      if (et && (!headers["X-Collie-Display-Zone"] || headers["X-Collie-Display-Zone"] === displayClock.zone)) apiEtags.set(etagKey, et);
     }
     if (!r.hub && method !== "GET" && (String(path).startsWith("/api/super/") || String(path).startsWith("/api/memory/"))) {
       apiEtags.clear();
@@ -29945,7 +30006,7 @@
         const attachedWorkersHtml = renderAttachedWorkersHtml(attachedWorkers);
         const groundingMetaHtml = groundingInMeta ? renderGroundingMetaHtml(e) : "";
         const optsHtml = renderOpts();
-        const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
+        const bodyText = e.tone === "quota-switch" ? (curLang() === "en" ? locEv(e.text) : localizeResetText(e.text)) : e.text;
         return `<div class="say${cont ? " cont" : ""}${sameTopic ? " is-same-topic" : ""}${topicSwitch ? " is-topic-switch" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}${hasGroundingInActs ? " has-grounding" : ""}"${rootAttr}${item.tightNext ? ' data-tight-next="1"' : ""}${item.sepNext ? ' data-sep-next="1"' : ""}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${groundingMetaHtml}${optsHtml}${renderFoot()}${inPlaceHtml}${renderCmt()}</div></div>`;
       },
     };
@@ -57559,17 +57620,15 @@
     if (npPinsMoreEl) npPinsMoreEl.hidden = m !== "pins" || exp || !_npHasExtraPins;
   }
   function formatNotebookDate(isoDate) {
-    const d = isoDate ? new Date(isoDate + "T00:00:00") : new Date();
-    return Number.isNaN(d.getTime()) ? "" : tx("common.monthDay", "", { m: d.getMonth() + 1, d: d.getDate() });
+    const key = isoDate || localCalendarDayKey(Date.now());
+    return /^\d{4}-\d{2}-\d{2}$/.test(key) ? tx("common.monthDay", "", { m: +key.slice(5,7), d: +key.slice(8) }) : "";
   }
   function formatNotebookTimerClock(nextRunIso) {
-    const d = new Date(nextRunIso);
-    if (Number.isNaN(d.getTime())) return "";
-    const now = new Date(), hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return hm;
-    const tmr = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    if (d.getFullYear() === tmr.getFullYear() && d.getMonth() === tmr.getMonth() && d.getDate() === tmr.getDate()) return tx("common.tomorrowShort", "", { hm });
-    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+    const key = localCalendarDayKey(nextRunIso); if (!key) return "";
+    const today = localCalendarDayKey(Date.now()), hm = formatHHMM24(nextRunIso);
+    if (key === today) return hm;
+    if (key === displayClock.shift(today, 1)) return tx("common.tomorrowShort", "", { hm });
+    return `${+key.slice(5,7)}/${+key.slice(8)} ${hm}`;
   }
   function formatNotebookTimerFreq(spec) {
     const k = String(spec || "").trim().split(/\s+/)[0];
@@ -58926,19 +58985,18 @@
   var _npPinJumpTimer = 0;
 
   function pinTimeInfo(iso, grouped) {
-    const d = iso ? new Date(iso) : null;
-    if (!d || Number.isNaN(d.getTime())) return { grp: "earlier", when: "" };
-    const now = new Date(), y = now.getFullYear(), m = now.getMonth(), day = now.getDate();
-    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    const isZh = curLang() === "zh";
-    if (d >= new Date(y, m, day)) return { grp: "today", when: hm };
-    if (d >= new Date(y, m, day - 1)) return { grp: "yday", when: grouped ? hm : tx("notes.pinYesterday") };
-    if (d >= new Date(y, m, day - ((now.getDay() + 6) % 7))) {
-      const wds = isZh ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-      return { grp: "week", when: wds[d.getDay()] };
+    const key = localCalendarDayKey(iso);
+    if (!key) return { grp: "earlier", when: "" };
+    const today = localCalendarDayKey(Date.now()), wd = displayClock.civil(today).getUTCDay();
+    const hm = formatHHMM24(iso);
+    if (key >= today) return { grp: "today", when: hm };
+    if (key === displayClock.shift(today, -1)) return { grp: "yday", when: grouped ? hm : tx("notes.pinYesterday") };
+    if (key >= displayClock.shift(today, -((wd + 6) % 7))) {
+      const days = curLang() === "zh" ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      return { grp: "week", when: days[displayClock.civil(key).getUTCDay()] };
     }
-    const md = `${d.getMonth() + 1}/${d.getDate()}`;
-    return { grp: "earlier", when: d.getFullYear() === y ? md : `${d.getFullYear()}/${md}` };
+    const md = `${+key.slice(5,7)}/${+key.slice(8)}`;
+    return { grp: "earlier", when: today.slice(0,4) === key.slice(0,4) ? md : key.slice(0,4) + "/" + md };
   }
   function notebookPinRowHTML(p, grouped) {
     const rawSum = typeof stripNotebookInternalPrefix === "function" ? stripNotebookInternalPrefix(p.summary) : String(p.summary || "").trim();
@@ -62867,10 +62925,7 @@
   }
 
   function todayLocalYMD(d = new Date()) {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return `${y}-${m}-${day}`;
+    return localCalendarDayKey(d);
   }
 
   function isServerTodayYMD(d) {
@@ -62885,32 +62940,31 @@
   function parseYMDLocal(ymd) {
     const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
     if (!m) return null;
-    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return displayClock.civil(ymd);
   }
 
   function shiftYMDLocal(ymd, deltaDays) {
     const dt = parseYMDLocal(ymd);
     if (!dt) return "";
-    dt.setDate(dt.getDate() + deltaDays);
-    return todayLocalYMD(dt);
+    return displayClock.shift(ymd, deltaDays);
   }
 
   function splitTodayDateParts(ymd) {
     const dt = parseYMDLocal(ymd);
     if (!dt) return { eyebrow: "", main: String(ymd || "") };
     if (curLang() === "zh") {
-      const wd = ["日", "一", "二", "三", "四", "五", "六"][dt.getDay()];
+      const wd = ["日", "一", "二", "三", "四", "五", "六"][dt.getUTCDay()];
       return {
-        eyebrow: `${dt.getFullYear()}年${dt.getMonth() + 1}月 · 周${wd}`,
-        main: `${String(dt.getMonth() + 1).padStart(2, "0")}月${String(dt.getDate()).padStart(2, "0")}日`,
+        eyebrow: `${dt.getUTCFullYear()}年${dt.getUTCMonth() + 1}月 · 周${wd}`,
+        main: `${String(dt.getUTCMonth() + 1).padStart(2, "0")}月${String(dt.getUTCDate()).padStart(2, "0")}日`,
       };
     }
     try {
-      const mo = new Intl.DateTimeFormat("en-US", { month: "short" }).format(dt);
-      const wd = new Intl.DateTimeFormat("en-US", { weekday: "short" }).format(dt);
+      const mo = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short" }).format(dt);
+      const wd = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short" }).format(dt);
       return {
-        eyebrow: `${mo} ${dt.getFullYear()} · ${wd}`,
-        main: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(dt),
+        eyebrow: `${mo} ${dt.getUTCFullYear()} · ${wd}`,
+        main: new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(dt),
       };
     } catch {
       return { eyebrow: "", main: String(ymd || "") };
@@ -62949,10 +63003,10 @@
     const dt = parseYMDLocal(ymd);
     if (!dt) return String(ymd || "");
     if (curLang() === "zh") {
-      return `${dt.getMonth() + 1}月${dt.getDate()}日`;
+      return `${dt.getUTCMonth() + 1}月${dt.getUTCDate()}日`;
     }
     try {
-      return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(dt);
+      return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(dt);
     } catch {
       return ymd;
     }
@@ -63632,7 +63686,7 @@
     const isLiveToday = isServerTodayYMD(todayViewDate) || !!data?.is_today;
     if (!isLiveToday) return;
     const now = new Date();
-    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 2, 0);
+    const nextMidnight = new Date(displayClock.nextDay(+now) + 2000);
     let waitMs = nextMidnight.getTime() - now.getTime();
     const timers = Array.isArray(data?.remaining_timers) ? data.remaining_timers : [];
     for (const tm of timers) {
@@ -63641,7 +63695,7 @@
       if (Number.isFinite(fireMs) && fireMs > 0 && fireMs < waitMs) waitMs = fireMs;
     }
     if (!Number.isFinite(waitMs) || waitMs <= 0) waitMs = 1500;
-    waitMs = Math.max(1000, Math.min(waitMs, 24 * 60 * 60 * 1000 + 5000));
+    waitMs = Math.max(1000, Math.min(waitMs, 26 * 60 * 60 * 1000 + 5000));
     _todayBoundaryTimer = setTimeout(() => {
       _todayBoundaryTimer = 0;
       if (!todayViewActive || view !== "collie" || cachePreAuth || document.hidden) return;
@@ -63892,6 +63946,7 @@
     const reqLiveToday = isServerTodayYMD(cleanDate);
     const reqDate = reqLiveToday ? "" : cleanDate;
     const cacheKey = reqDate || TODAY_LIVE_KEY;
+    const requestedZone = displayClock.zone;
     const etagKey = "today:" + cacheKey;
     const isSilent = !!opts.silent;
     const seq = isSilent ? _todayReqSeq : ++_todayReqSeq;
@@ -63946,6 +64001,7 @@
     const url = reqDate ? `/api/super/today?date=${encodeURIComponent(reqDate)}` : "/api/super/today";
     try {
       const data = await api(url, { etagKey });
+      if (displayClock.zone !== requestedZone) return null;
       if (!data || typeof data !== "object") {
         if (!isSilent && canRenderToPane()) {
           if (!cached) renderTodayView(null, tx("today.loadFailed"));
@@ -75008,7 +75064,7 @@
         waitForNodesReconnect, when, workerDisplayName, workerLabelOf, workerStatus,
         allKnownEntries, cleanNotebookTitle, cleanSourceBadgeLabel, cleanTopicText, entryIdNum,
         resolveEntrySourceBadge,
-        formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
+        displayClock, changeDisplayZone, formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
         highlightTermsHTML, inPlaceReplySummaryText, isPendingChatDelete, localCalendarDayKey,
         normalizeTopicKey, parseTaskStatusPrefix, resolveVisibleEntryId, sepTime,
         splitUserAttachmentBlock, toValidTs, ICON_TOPIC_PIN_FILLED,
@@ -75413,7 +75469,33 @@
     };
     $("#local-app-x").onclick = () => { store.set("local-app-off", true); $("#local-app").hidden = true; };
   }
-  function refreshAllForLang() {
+  function changeDisplayZone(zone) {
+    if (zone) store.set("displayZone", zone); else store.del("displayZone");
+    checkDisplayZone();
+  }
+  let displayDaySeen = displayClock.parts(Date.now()).ymd, displayDayTimer;
+  function armDisplayDay() {
+    if (!_vpBrowser) return; // Only a live document needs a wake-up at midnight.
+    clearTimeout(displayDayTimer);
+    displayDayTimer = setTimeout(checkDisplayZone, Math.max(1000, displayClock.nextDay(Date.now()) - Date.now() + 100));
+  }
+  function checkDisplayZone() {
+    const changed = displayClock.refresh(), day = displayClock.parts(Date.now()).ymd;
+    armDisplayDay();
+    if (!changed && displayDaySeen === day) return;
+    displayDaySeen = day;
+    _dayStamp = ""; _todayCache.clear(); _todayServerTodayYMD = ""; _todayData = null;
+    _todayReqSeq++; _todayFgPending = 0; _todayMobFetchedAt = 0; _todayRenderedSig = "";
+    clearTodayBoundaryTimer(); clearSuperPeersCaches(); resetNotebookCacheState();
+    _lastNbFilesSig = _lastNbDateSig = _lastNbTimersSig = "";
+    refreshAllForLang(true);
+    if (booted && !cachePreAuth) {
+      if (todayViewActive) loadTodayView(todayViewDate); else scheduleTodayRefresh();
+      if (notesOpen) loadNotebook();
+      if (intModal?.open && intModalKind === "peers") refreshPeerModalData({ force: true });
+    }
+  }
+  function refreshAllForLang(timeOnly = false) {
     rebuildTimeFormatters();
     // Invalidate cached DOM signatures for immediate repaint.
     superBodyKey = "";
@@ -75494,7 +75576,7 @@
         if (wdThreadEl?._redraw) wdThreadEl._redraw();
       } catch {}
     }
-    if (sheet?.open) {
+    if (!timeOnly && sheet?.open) {
       try { suggestName(); } catch {}
     }
     if (timerModal?.open) {
@@ -77620,6 +77702,10 @@
   document.addEventListener("paste", handleGlobalUnfocusedPaste);
   hydrateMainComposerDraft();
   initSuperCiteSuggest();
+  armDisplayDay();
+  addEventListener("storage", e => { if (!e.key || e.key === "collie.displayZone") { checkDisplayZone(); if (view === "prefs") renderPrefs(); } });
+  addEventListener("focus", checkDisplayZone);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkDisplayZone(); });
   initSelectionQuoteReply();
   window.CollieI18n?.onChange?.(() => refreshAllForLang());
   boot();

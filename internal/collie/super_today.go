@@ -141,20 +141,28 @@ func (s *Server) superToday(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.sup.now()
-	loc := now.Location()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	loc, ok := displayLocation(w, r, now.Location())
+	if !ok {
+		return
+	}
+	now = now.In(loc)
+	todayStart := localDayStart(now.Year(), now.Month(), now.Day(), loc)
 	todayStr := todayStart.Format("2006-01-02")
 
 	rawDate := strings.TrimSpace(r.URL.Query().Get("date"))
 	targetStart := todayStart
 	targetStr := todayStr
 	if rawDate != "" {
-		parsed, err := time.ParseInLocation("2006-01-02", rawDate, loc)
+		parsed, err := time.Parse("2006-01-02", rawDate)
 		if err != nil || parsed.Format("2006-01-02") != rawDate {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "date must be YYYY-MM-DD"})
 			return
 		}
-		targetStart = time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, loc)
+		targetStart = localDayStart(parsed.Year(), parsed.Month(), parsed.Day(), loc)
+		if targetStart.Format("2006-01-02") != rawDate {
+			writeJSON(w, 400, map[string]string{"error": "date does not exist in display timezone"})
+			return
+		}
 		targetStr = rawDate
 	}
 
@@ -165,9 +173,9 @@ func (s *Server) superToday(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildTodayView(ctx context.Context, now, todayStart, dayStart time.Time, dateStr string) todayView {
 	sp := s.sup
 	loc := dayStart.Location()
-	dayEnd := dayStart.AddDate(0, 0, 1)
+	dayEnd := nextDisplayDay(dayStart)
 	isToday := dayStart.Equal(todayStart)
-	prevDate := dayStart.AddDate(0, 0, -1).Format("2006-01-02")
+	prevDate := dayStart.Add(-time.Nanosecond).Format("2006-01-02")
 	nextDate := ""
 	if dayStart.Before(todayStart) {
 		nextDate = dayEnd.Format("2006-01-02")
@@ -1039,7 +1047,7 @@ func collectTodayQuietRuns(customTimers []*Timer, builtinTimers map[string]*Time
 			})
 		}
 		// Legacy migrated builtin row with LastOutcome=="skipped" and no Runs slice.
-		if len(tm.Runs) == 0 && matchedRuns == 0 && tm.LastDate == dateStr && tm.LastOutcome == "skipped" && tm.LastRun != nil && !tm.LastRun.IsZero() {
+		if len(tm.Runs) == 0 && matchedRuns == 0 && tm.LastOutcome == "skipped" && tm.LastRun != nil && !tm.LastRun.IsZero() {
 			atLocal := tm.LastRun.In(loc)
 			if !atLocal.Before(dayStart) && atLocal.Before(dayEnd) {
 				reasonKind, reason := classifyTodayQuietReason(def.Kind, timerRunStatusSkipped, "")

@@ -2558,7 +2558,7 @@ func cors(h http.Handler) http.Handler {
 			hd.Set("Access-Control-Expose-Headers", "X-Collie-Web, X-Collie-Auth, X-File-Kind, X-File-Size, X-File-Path, X-File-Thumb, X-Thumb-Mime, X-Image-Width, X-Image-Height, X-Collie-Resolved-Path, ETag, Content-Disposition, Content-Range, Accept-Ranges")
 			if r.Method == http.MethodOptions {
 				hd.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE")
-				hd.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match")
+				hd.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match, X-Collie-Display-Zone")
 				hd.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
 				return

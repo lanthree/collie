@@ -1219,6 +1219,8 @@
     </header>
     <div class="tm-sheet-body">
       <div class="tm-mfield">
+        <small class="muted" data-i18n="tz.execution">规则和输入按 Hub 执行时区，不按显示时区；下次执行按显示区展示。</small>
+        <small class="muted" id="tm-hub-clock"></small>
         <span class="tm-lab" data-i18n="timer.when">什么时候</span>
         <div class="tm-when">
           <div class="seg tm-mode">
@@ -1405,7 +1407,7 @@
       <div class="qp-usage-models" id="qp-usage-models" role="tabpanel" aria-labelledby="qp-usage-tab-today"></div>
     </div>
     <div class="qp-foot-meta">
-      <span data-i18n="quota.foot">仅读取本机官方状态，不消耗模型额度</span>
+      <span data-i18n="quota.foot">只读状态 · 今日/7日用量按各来源本地日汇总，不随显示时区重算</span>
       <span id="qp-cooldown" class="qp-cooldown"></span>
     </div>
   </footer>

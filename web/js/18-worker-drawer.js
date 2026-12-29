@@ -122,8 +122,13 @@
   let wdHeaderRawModel = "";
   let wdHeaderEffort = "";
   let wdHeaderModelInfo = null;
+  // Quota reset instants stored by the Hub render in the configured display zone.
+  function wdLocResets(s) {
+    const dt = window.CollieDisplayTime;
+    return typeof dt?.localizeResets === "function" ? dt.localizeResets(String(s ?? "")) : String(s ?? "");
+  }
   function wdShortErrText(err) {
-    const first = String(err || "").split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
+    const first = wdLocResets(err).split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
     if (!first) return "";
     if (/(?:server\s+error\s+mid-response|the\s+response\s+above\s+may\s+be\s+incomplete|upstream\s+stream\s+error|stream\s+error\b)/i.test(first)) {
       return tx("worker.shortErrStreamInterrupted", "上游流式中断");
@@ -1673,7 +1678,7 @@
     }
     const { status, lastErr, retryCount } = ctx;
     const isErrOrRetry = status === "retrying" || status === "error" || (status === "failed" && isQuotaWorkerState(ctx.activePane, ctx.supW, null, lastErr));
-    const errText = String(lastErr || "").trim();
+    const errText = wdLocResets(lastErr).trim();
     const n = Number(retryCount) || 0;
     if (!isErrOrRetry || (!errText && n <= 0)) {
       if (!wdErrBanner.hidden) wdErrBanner.hidden = true;
@@ -1743,7 +1748,7 @@
     if (machLabel) {
       parts.push(`<span class="wd-status-sep" aria-hidden="true">·</span><span class="wd-status-machine">${esc(machLabel)}</span>`);
     }
-    const tip = [stLabel, showErr ? String(lastErr).replace(/\s+/g, " ").trim() : "", badge.tip, machLabel].filter(Boolean).join(" · ");
+    const tip = [stLabel, showErr ? wdLocResets(lastErr).replace(/\s+/g, " ").trim() : "", badge.tip, machLabel].filter(Boolean).join(" · ");
     if (wdStatusEl.title !== tip) wdStatusEl.title = tip;
     setHTML(wdStatusEl, `<span class="${esc(dotCls)}" aria-hidden="true"></span><span class="wd-status-txt">${parts.join("")}</span>`);
     syncWdErrBanner(ctx);

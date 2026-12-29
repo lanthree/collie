@@ -3076,6 +3076,7 @@
     if (!rawAt) return "";
     const d = new Date(rawAt);
     if (Number.isNaN(d.getTime())) return "";
+    if (window.CollieDisplayTime) return window.CollieDisplayTime.parts(+d).hm;
     const hh = String(d.getHours()).padStart(2, "0");
     const mm = String(d.getMinutes()).padStart(2, "0");
     return `${hh}:${mm}`;
@@ -3085,6 +3086,7 @@
     if (!rawAt) return "";
     const d = new Date(rawAt);
     if (Number.isNaN(d.getTime())) return "";
+    if (window.CollieDisplayTime) return window.CollieDisplayTime.parts(+d).ymd.replace(/-/g, ".");
     const yyyy = String(d.getFullYear());
     const mm = String(d.getMonth() + 1).padStart(2, "0");
     const dd = String(d.getDate()).padStart(2, "0");
@@ -6130,8 +6132,7 @@
 
   function makeFilename() {
     const now = new Date();
-    const pad = (n) => String(n).padStart(2, "0");
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const stamp = formatDateDot(now).replace(/\./g, "") + "-" + formatHHMM(now).replace(":", "");
     const app = getActiveAppearance(state.themeOverride);
     return `collie-share-${stamp}-${app.coat}-${app.theme}.png`;
   }

@@ -1667,7 +1667,7 @@
 
     const agStale = !isUnavailableSec && isAgentStale(ag, nowMs, mg.updated_at || snapshot?.updated_at || "");
     const updatedHtml = agUpdatedAt
-      ? `<time class="qa-updated${agStale ? " is-stale" : ""}" datetime="${esc(agUpdatedAt)}" title="${esc(agUpdatedAt)}">${esc(formatUpdatedAgo(agUpdatedAt, nowMs))}</time>`
+      ? `<time class="qa-updated${agStale ? " is-stale" : ""}" datetime="${esc(agUpdatedAt)}" title="${esc(window.CollieDisplayTime?.tooltip(agUpdatedAt) || agUpdatedAt)}">${esc(formatUpdatedAgo(agUpdatedAt, nowMs))}</time>`
       : "";
     const staleHtml = agStale
       ? `<span class="qa-stale" data-quota-stale="true">${esc(tr("quota.staleBadge", "滞后"))}</span>`

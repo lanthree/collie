@@ -27,9 +27,9 @@
   const kbNum = (n) => (n / 1024).toFixed(1);
   const kbCap = (n) => (n % 1024 === 0 ? String(n / 1024) : (n / 1024).toFixed(1)) + " KB";
   const dayTime = (t) => {
-    const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
-    const hm = d.toTimeString().slice(0, 5);
-    return d.toDateString() === today ? tx("common.todayTime", "今天 {hm}", { hm }) : d.toDateString() === tmr ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
+    const key = localCalendarDayKey(t); if (!key) return "";
+    const today = localCalendarDayKey(Date.now()), hm = formatHHMM24(t);
+    return key === today ? tx("common.todayTime", "今天 {hm}", { hm }) : key === displayClock.shift(today, 1) ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: +key.slice(5,7), d: +key.slice(8), hm });
   };
 
   function clearMemoryHighlights() {
@@ -486,20 +486,20 @@
   function resolveDoneDate(f) {
     if (f?.mod) {
       const d = new Date(f.mod);
-      if (!Number.isNaN(d.getTime())) return d;
+      if (!Number.isNaN(d.getTime())) return displayClock.civil(localCalendarDayKey(d));
     }
     const m = String(f?.name || "").match(/(20\d{2})[-_]?(\d{2})[-_]?(\d{2})/);
     if (m) {
-      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      const d = displayClock.civil(`${m[1]}-${m[2]}-${m[3]}`);
       if (!Number.isNaN(d.getTime())) return d;
     }
     return null;
   }
   function bucketDoneMemoryItems(items, nowDate = new Date()) {
     const now = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate : new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const nowY = now.getFullYear();
-    const nowM = now.getMonth();
+    const todayStart = displayClock.civil(localCalendarDayKey(now));
+    const nowY = todayStart.getUTCFullYear();
+    const nowM = todayStart.getUTCMonth();
     const map = new Map();
     const list = [];
     for (const item of items || []) {
@@ -507,15 +507,15 @@
       const d = resolveDoneDate(f);
       let key = "done:unknown", label = tx("mem.bucketEarlier", "更早"), kind = "month";
       if (d) {
-        const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
-        const itemDay = new Date(y, m, day);
+        const y = d.getUTCFullYear(), m = d.getUTCMonth(), day = d.getUTCDate();
+        const itemDay = d;
         const diffDays = Math.round((todayStart - itemDay) / 86400000);
         if (diffDays < 7) {
           kind = "day";
           key = `done:day:${y}-${pad2(m + 1)}-${pad2(day)}`;
           if (diffDays <= 0) label = tx("mem.bucketToday", "今天");
           else if (diffDays === 1) label = tx("mem.bucketYesterday", "昨天");
-          else label = `${pad2(m + 1)}-${pad2(day)} ${doneWeekday(d.getDay())}`;
+          else label = `${pad2(m + 1)}-${pad2(day)} ${doneWeekday(d.getUTCDay())}`;
         } else if (y === nowY && m === nowM) {
           kind = "week";
           const weekIdx = Math.floor((day - 1) / 7) + 1;

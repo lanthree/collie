@@ -1661,7 +1661,7 @@
         const attachedWorkersHtml = renderAttachedWorkersHtml(attachedWorkers);
         const groundingMetaHtml = groundingInMeta ? renderGroundingMetaHtml(e) : "";
         const optsHtml = renderOpts();
-        const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
+        const bodyText = e.tone === "quota-switch" ? (curLang() === "en" ? locEv(e.text) : localizeResetText(e.text)) : e.text;
         return `<div class="say${cont ? " cont" : ""}${sameTopic ? " is-same-topic" : ""}${topicSwitch ? " is-topic-switch" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}${hasGroundingInActs ? " has-grounding" : ""}"${rootAttr}${item.tightNext ? ' data-tight-next="1"' : ""}${item.sepNext ? ' data-sep-next="1"' : ""}>${pinBadge}<span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${groundingMetaHtml}${optsHtml}${renderFoot()}${inPlaceHtml}${renderCmt()}</div></div>`;
       },
     };

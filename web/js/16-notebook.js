@@ -345,17 +345,15 @@
     if (npPinsMoreEl) npPinsMoreEl.hidden = m !== "pins" || exp || !_npHasExtraPins;
   }
   function formatNotebookDate(isoDate) {
-    const d = isoDate ? new Date(isoDate + "T00:00:00") : new Date();
-    return Number.isNaN(d.getTime()) ? "" : tx("common.monthDay", "", { m: d.getMonth() + 1, d: d.getDate() });
+    const key = isoDate || localCalendarDayKey(Date.now());
+    return /^\d{4}-\d{2}-\d{2}$/.test(key) ? tx("common.monthDay", "", { m: +key.slice(5,7), d: +key.slice(8) }) : "";
   }
   function formatNotebookTimerClock(nextRunIso) {
-    const d = new Date(nextRunIso);
-    if (Number.isNaN(d.getTime())) return "";
-    const now = new Date(), hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return hm;
-    const tmr = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    if (d.getFullYear() === tmr.getFullYear() && d.getMonth() === tmr.getMonth() && d.getDate() === tmr.getDate()) return tx("common.tomorrowShort", "", { hm });
-    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+    const key = localCalendarDayKey(nextRunIso); if (!key) return "";
+    const today = localCalendarDayKey(Date.now()), hm = formatHHMM24(nextRunIso);
+    if (key === today) return hm;
+    if (key === displayClock.shift(today, 1)) return tx("common.tomorrowShort", "", { hm });
+    return `${+key.slice(5,7)}/${+key.slice(8)} ${hm}`;
   }
   function formatNotebookTimerFreq(spec) {
     const k = String(spec || "").trim().split(/\s+/)[0];

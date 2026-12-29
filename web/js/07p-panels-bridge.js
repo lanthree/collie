@@ -48,7 +48,7 @@
     waitForNodesReconnect, when, workerDisplayName, workerLabelOf, workerStatus,
     allKnownEntries, cleanNotebookTitle, cleanSourceBadgeLabel, cleanTopicText, entryIdNum,
     resolveEntrySourceBadge,
-    formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
+    displayClock, changeDisplayZone, formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
     highlightTermsHTML, inPlaceReplySummaryText, isPendingChatDelete, localCalendarDayKey,
     normalizeTopicKey, parseTaskStatusPrefix, resolveVisibleEntryId, sepTime,
     splitUserAttachmentBlock, toValidTs, ICON_TOPIC_PIN_FILLED,

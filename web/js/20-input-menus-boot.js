@@ -4346,7 +4346,7 @@
         waitForNodesReconnect, when, workerDisplayName, workerLabelOf, workerStatus,
         allKnownEntries, cleanNotebookTitle, cleanSourceBadgeLabel, cleanTopicText, entryIdNum,
         resolveEntrySourceBadge,
-        formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
+        displayClock, changeDisplayZone, formatCalendarTimeCompact, formatCompactElapsed, formatHHMM24, formatSubtleDayLabel,
         highlightTermsHTML, inPlaceReplySummaryText, isPendingChatDelete, localCalendarDayKey,
         normalizeTopicKey, parseTaskStatusPrefix, resolveVisibleEntryId, sepTime,
         splitUserAttachmentBlock, toValidTs, ICON_TOPIC_PIN_FILLED,
@@ -4751,7 +4751,33 @@
     };
     $("#local-app-x").onclick = () => { store.set("local-app-off", true); $("#local-app").hidden = true; };
   }
-  function refreshAllForLang() {
+  function changeDisplayZone(zone) {
+    if (zone) store.set("displayZone", zone); else store.del("displayZone");
+    checkDisplayZone();
+  }
+  let displayDaySeen = displayClock.parts(Date.now()).ymd, displayDayTimer;
+  function armDisplayDay() {
+    if (!_vpBrowser) return; // Only a live document needs a wake-up at midnight.
+    clearTimeout(displayDayTimer);
+    displayDayTimer = setTimeout(checkDisplayZone, Math.max(1000, displayClock.nextDay(Date.now()) - Date.now() + 100));
+  }
+  function checkDisplayZone() {
+    const changed = displayClock.refresh(), day = displayClock.parts(Date.now()).ymd;
+    armDisplayDay();
+    if (!changed && displayDaySeen === day) return;
+    displayDaySeen = day;
+    _dayStamp = ""; _todayCache.clear(); _todayServerTodayYMD = ""; _todayData = null;
+    _todayReqSeq++; _todayFgPending = 0; _todayMobFetchedAt = 0; _todayRenderedSig = "";
+    clearTodayBoundaryTimer(); clearSuperPeersCaches(); resetNotebookCacheState();
+    _lastNbFilesSig = _lastNbDateSig = _lastNbTimersSig = "";
+    refreshAllForLang(true);
+    if (booted && !cachePreAuth) {
+      if (todayViewActive) loadTodayView(todayViewDate); else scheduleTodayRefresh();
+      if (notesOpen) loadNotebook();
+      if (intModal?.open && intModalKind === "peers") refreshPeerModalData({ force: true });
+    }
+  }
+  function refreshAllForLang(timeOnly = false) {
     rebuildTimeFormatters();
     // Invalidate cached DOM signatures for immediate repaint.
     superBodyKey = "";
@@ -4832,7 +4858,7 @@
         if (wdThreadEl?._redraw) wdThreadEl._redraw();
       } catch {}
     }
-    if (sheet?.open) {
+    if (!timeOnly && sheet?.open) {
       try { suggestName(); } catch {}
     }
     if (timerModal?.open) {
@@ -6958,6 +6984,10 @@
   document.addEventListener("paste", handleGlobalUnfocusedPaste);
   hydrateMainComposerDraft();
   initSuperCiteSuggest();
+  armDisplayDay();
+  addEventListener("storage", e => { if (!e.key || e.key === "collie.displayZone") { checkDisplayZone(); if (view === "prefs") renderPrefs(); } });
+  addEventListener("focus", checkDisplayZone);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkDisplayZone(); });
   initSelectionQuoteReply();
   window.CollieI18n?.onChange?.(() => refreshAllForLang());
   boot();

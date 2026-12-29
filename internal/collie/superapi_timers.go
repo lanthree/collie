@@ -18,6 +18,24 @@ import (
 func (s *Server) superTimers(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	now := sp.now()
+	if clock := r.URL.Query().Get("clock"); clock != "" {
+		// Return wall-clock suggestions from the actual scheduler, not the viewer's browser.
+		t := now
+		switch clock {
+		case "30":
+			t = now.Add(30 * time.Minute)
+		case "60":
+			t = now.Add(time.Hour)
+		case "am":
+			t = time.Date(now.Year(), now.Month(), now.Day()+1, 9, 0, 0, 0, now.Location())
+		default:
+			writeJSON(w, 400, map[string]string{"error": "invalid clock suggestion"})
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, map[string]string{"at": t.Format("2006-01-02T15:04"), "zone": t.Format("MST -07:00")})
+		return
+	}
 	sp.mu.Lock()
 	sorted := sortedTimers(sp.st.Timers)
 	all := make([]*Timer, len(sorted))
@@ -132,14 +150,15 @@ func sortedTimers(ts []*Timer) []*Timer {
 
 func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Spec     string `json:"spec"`
-		Text     string `json:"text"`
-		Thread   string `json:"thread"`
-		Target   string `json:"target"`
-		Topic    string `json:"topic"`
-		Owner    string `json:"owner"`
-		CheckCmd string `json:"check_cmd"`
-		For      string `json:"for"`
+		RequireFuture bool   `json:"require_future"`
+		Spec          string `json:"spec"`
+		Text          string `json:"text"`
+		Thread        string `json:"thread"`
+		Target        string `json:"target"`
+		Topic         string `json:"topic"`
+		Owner         string `json:"owner"`
+		CheckCmd      string `json:"check_cmd"`
+		For           string `json:"for"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -167,7 +186,11 @@ func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp := s.sup
-	next, err := parseSpec(body.Spec, sp.now())
+	now := sp.now()
+	next, err := parseSpec(body.Spec, now)
+	if err == nil && body.RequireFuture && strings.HasPrefix(body.Spec, "at ") && (!next.After(now) || next.Format("2006-01-02 15:04") != strings.TrimPrefix(body.Spec, "at ")) {
+		err = errors.New("choose a future date and time that exists in the Hub execution timezone")
+	}
 	if err != nil || strings.TrimSpace(body.Text) == "" {
 		msg := "text is required"
 		if err != nil {

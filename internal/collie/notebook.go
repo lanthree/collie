@@ -708,7 +708,12 @@ func readNotebookTaskFiles(memDir string) []notebookTaskFile {
 }
 
 func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
+	now := s.sup.now()
+	loc, ok := displayLocation(w, r, now.Location())
+	if !ok {
+		return
+	}
+	now = now.In(loc)
 	memDirHint := ""
 	if s.sup != nil {
 		memDirHint = s.sup.memDir()

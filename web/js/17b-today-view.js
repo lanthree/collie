@@ -730,10 +730,7 @@
   }
 
   function todayLocalYMD(d = new Date()) {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return `${y}-${m}-${day}`;
+    return localCalendarDayKey(d);
   }
 
   function isServerTodayYMD(d) {
@@ -748,32 +745,31 @@
   function parseYMDLocal(ymd) {
     const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
     if (!m) return null;
-    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return displayClock.civil(ymd);
   }
 
   function shiftYMDLocal(ymd, deltaDays) {
     const dt = parseYMDLocal(ymd);
     if (!dt) return "";
-    dt.setDate(dt.getDate() + deltaDays);
-    return todayLocalYMD(dt);
+    return displayClock.shift(ymd, deltaDays);
   }
 
   function splitTodayDateParts(ymd) {
     const dt = parseYMDLocal(ymd);
     if (!dt) return { eyebrow: "", main: String(ymd || "") };
     if (curLang() === "zh") {
-      const wd = ["日", "一", "二", "三", "四", "五", "六"][dt.getDay()];
+      const wd = ["日", "一", "二", "三", "四", "五", "六"][dt.getUTCDay()];
       return {
-        eyebrow: `${dt.getFullYear()}年${dt.getMonth() + 1}月 · 周${wd}`,
-        main: `${String(dt.getMonth() + 1).padStart(2, "0")}月${String(dt.getDate()).padStart(2, "0")}日`,
+        eyebrow: `${dt.getUTCFullYear()}年${dt.getUTCMonth() + 1}月 · 周${wd}`,
+        main: `${String(dt.getUTCMonth() + 1).padStart(2, "0")}月${String(dt.getUTCDate()).padStart(2, "0")}日`,
       };
     }
     try {
-      const mo = new Intl.DateTimeFormat("en-US", { month: "short" }).format(dt);
-      const wd = new Intl.DateTimeFormat("en-US", { weekday: "short" }).format(dt);
+      const mo = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short" }).format(dt);
+      const wd = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short" }).format(dt);
       return {
-        eyebrow: `${mo} ${dt.getFullYear()} · ${wd}`,
-        main: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(dt),
+        eyebrow: `${mo} ${dt.getUTCFullYear()} · ${wd}`,
+        main: new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(dt),
       };
     } catch {
       return { eyebrow: "", main: String(ymd || "") };
@@ -812,10 +808,10 @@
     const dt = parseYMDLocal(ymd);
     if (!dt) return String(ymd || "");
     if (curLang() === "zh") {
-      return `${dt.getMonth() + 1}月${dt.getDate()}日`;
+      return `${dt.getUTCMonth() + 1}月${dt.getUTCDate()}日`;
     }
     try {
-      return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(dt);
+      return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(dt);
     } catch {
       return ymd;
     }
@@ -1495,7 +1491,7 @@
     const isLiveToday = isServerTodayYMD(todayViewDate) || !!data?.is_today;
     if (!isLiveToday) return;
     const now = new Date();
-    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 2, 0);
+    const nextMidnight = new Date(displayClock.nextDay(+now) + 2000);
     let waitMs = nextMidnight.getTime() - now.getTime();
     const timers = Array.isArray(data?.remaining_timers) ? data.remaining_timers : [];
     for (const tm of timers) {
@@ -1504,7 +1500,7 @@
       if (Number.isFinite(fireMs) && fireMs > 0 && fireMs < waitMs) waitMs = fireMs;
     }
     if (!Number.isFinite(waitMs) || waitMs <= 0) waitMs = 1500;
-    waitMs = Math.max(1000, Math.min(waitMs, 24 * 60 * 60 * 1000 + 5000));
+    waitMs = Math.max(1000, Math.min(waitMs, 26 * 60 * 60 * 1000 + 5000));
     _todayBoundaryTimer = setTimeout(() => {
       _todayBoundaryTimer = 0;
       if (!todayViewActive || view !== "collie" || cachePreAuth || document.hidden) return;
@@ -1755,6 +1751,7 @@
     const reqLiveToday = isServerTodayYMD(cleanDate);
     const reqDate = reqLiveToday ? "" : cleanDate;
     const cacheKey = reqDate || TODAY_LIVE_KEY;
+    const requestedZone = displayClock.zone;
     const etagKey = "today:" + cacheKey;
     const isSilent = !!opts.silent;
     const seq = isSilent ? _todayReqSeq : ++_todayReqSeq;
@@ -1809,6 +1806,7 @@
     const url = reqDate ? `/api/super/today?date=${encodeURIComponent(reqDate)}` : "/api/super/today";
     try {
       const data = await api(url, { etagKey });
+      if (displayClock.zone !== requestedZone) return null;
       if (!data || typeof data !== "object") {
         if (!isSilent && canRenderToPane()) {
           if (!cached) renderTodayView(null, tx("today.loadFailed"));

@@ -283,7 +283,7 @@
     const machines = (__S.state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: __S.state.ok }]);
     const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     return [
-      curLang(), __S.prefsTab, langPref, prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), prefs.phrasePack(), prefs.phraseCustom(), __S.mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      curLang(), __S.prefsTab, langPref, displayClock.zone, store.get("displayZone", ""), prefs.theme(), prefs.coat(), prefs.font(), prefs.text(), prefs.phrasePack(), prefs.phraseCustom(), __S.mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
       `del:${delegateDecisionPrefSig()}`,
       `dbar:${composerDispatchBarEnabled() ? 1 : 0}`,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
@@ -421,9 +421,12 @@
     const delPlaceholder = tx("prefs.delegateLabelPlaceholder", "{def}（如：从第一性原理出发）", { def: delDefault });
     const delLabelRowHtml = delEnabled ? `<div class="pref pref-delegate-label"><div class="pl"><label for="prefs-delegate-label"><b>${esc(tx("prefs.delegateLabel", "委托键文案"))}</b></label><small>${esc(tx("prefs.delegateLabelSub", "留空自动回退默认「{def}」，跨设备同步，最多 {max} 字", { def: delDefault, max: DELEGATE_DECISION_MAX_RUNES }))}</small></div><div class="prefs-delegate-ctl"><div class="prefs-delegate-row"><input type="text" id="prefs-delegate-label" class="prefs-delegate-input" maxlength="48" autocomplete="off" placeholder="${esc(delPlaceholder)}" value="${esc(delCustom)}"><span class="prefs-delegate-cnt" id="prefs-delegate-cnt">${runeCount(delCustom)}/${DELEGATE_DECISION_MAX_RUNES}</span><button type="button" class="btn small primary prefs-delegate-save" data-delegate-act="save-label">${esc(tx("prefs.delegateLabelSave", "保存"))}</button></div><div class="prefs-delegate-err" id="prefs-delegate-err" role="alert"></div></div></div>` : "";
     const dispatchBarOn = composerDispatchBarEnabled();
+    const savedZone = displayClock.canonical(store.get("displayZone", ""));
+    const zoneControl = `<div class="pref pref-tz"><div class="pl"><label for="display-zone"><b>${esc(tx("tz.label"))}</b></label><small>${esc(tx(savedZone ? "tz.manual" : "tz.auto", "", { zone: displayClock.zone }))}</small></div><div class="tz-ctl"><div class="tz-combo" data-tz-combo><input id="display-zone" class="tz-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="display-zone-list" aria-haspopup="listbox" placeholder="${esc(displayClock.system())}" value="${esc(savedZone)}" autocomplete="off" spellcheck="false"><button type="button" class="tz-toggle" data-zone-toggle tabindex="-1" aria-label="${esc(tx("tz.toggleAria", "展开时区列表"))}" aria-expanded="false" aria-controls="display-zone-list"><svg class="tz-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div class="tz-list" id="display-zone-list" role="listbox" hidden></div></div><button type="button" class="btn small" data-zone-save>${esc(tx("common.save"))}</button><button type="button" class="btn small ghost" data-zone-auto>${esc(tx("tz.follow"))}</button></div></div>`;
     const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
+        ${zoneControl}
         ${row(esc(tx("prefs.lang", "语言")), esc(tx("prefs.langSub", "自动时跟随系统语言，切换后立即生效")), langSeg(langPref))}
         ${row(esc(tx("prefs.theme", "主题")), esc(tx("prefs.themeSub", "跟随系统时，设备切到深色模式这里也跟着变")), seg("theme", prefs.theme(), [["system", `<span class="theme-swatch system"></span>${esc(tx("prefs.themeSystem", "跟随系统"))}`], ["light", `<span class="theme-swatch light"></span>${esc(tx("prefs.themeLight", "浅色"))}`], ["dark", `<span class="theme-swatch dark"></span>${esc(tx("prefs.themeDark", "深色"))}`]]))}
         <div class="pref pref-coat"><div class="pl"><b>${esc(tx("prefs.coat", "毛色主题"))}</b><small>${esc(tx("prefs.coatSub", "微调纸底、气泡、边框与点缀色，浅色与深色模式自动配套"))}</small></div>${coatPick(prefs.coat())}</div>
@@ -532,6 +535,33 @@
         __S.phraseCustomPendingVal = null;
         void syncUIPrefsPatch({ phrase_custom: example }, { silent: true });
       }
+      return;
+    }
+    if (e.target?.id === "display-zone") {
+      const list = $("#display-zone-list");
+      if (list && list.hidden) {
+        const val = e.target.value.trim();
+        openDisplayZoneList({ showAll: !val || !!displayClock.canonical(val) });
+      }
+      return;
+    }
+    if (e.target.closest?.("[data-zone-toggle]")) {
+      toggleDisplayZoneList();
+      return;
+    }
+    const tzOpt = e.target.closest?.(".tz-opt[data-zone]");
+    if (tzOpt) {
+      const input = $("#display-zone");
+      if (input) {
+        input.value = tzOpt.dataset.zone || "";
+        input.focus?.();
+      }
+      closeDisplayZoneList();
+      return;
+    }
+    if (e.target.closest?.("[data-zone-auto], [data-zone-save]")) {
+      closeDisplayZoneList();
+      saveDisplayZoneFromInput(!!e.target.closest("[data-zone-auto]"));
       return;
     }
     const phraseBtn = e.target.closest?.('.phrase-pick[data-pref="phrasePack"] button');
@@ -669,9 +699,124 @@
       void saveDelegateDecisionLabel(inp?.value || "", { explicit: true });
     }
   });
+  let tzActiveIdx = -1;
+  let tzFilteredZones = [];
+  function getDisplayZoneOptions() {
+    return [...new Set(["UTC", displayClock.system(), ...(globalThis.Intl?.supportedValuesOf?.("timeZone") || [])])];
+  }
+  function filterDisplayZones(query) {
+    const all = getDisplayZoneOptions();
+    const q = String(query || "").trim().toLowerCase().replace(/\s+/g, "_");
+    if (!q) return all;
+    const exact = [], starts = [], segStarts = [], rest = [];
+    for (const z of all) {
+      const zl = z.toLowerCase();
+      if (zl === q) exact.push(z);
+      else if (zl.startsWith(q)) starts.push(z);
+      else if (zl.includes("/" + q) || zl.includes("_" + q)) segStarts.push(z);
+      else if (zl.includes(q)) rest.push(z);
+    }
+    return [...exact, ...starts, ...segStarts, ...rest];
+  }
+  function setDisplayZoneExpanded(open) {
+    const input = $("#display-zone");
+    const toggle = $("#prefs-body")?.querySelector?.("[data-zone-toggle]");
+    const list = $("#display-zone-list");
+    if (input) {
+      input.setAttribute("aria-expanded", open ? "true" : "false");
+      if (!open) input.removeAttribute("aria-activedescendant");
+    }
+    if (toggle) toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (list) list.hidden = !open;
+  }
+  function closeDisplayZoneList() {
+    tzActiveIdx = -1;
+    setDisplayZoneExpanded(false);
+  }
+  function setDisplayZoneActive(idx, { scroll = true } = {}) {
+    const list = $("#display-zone-list");
+    const input = $("#display-zone");
+    if (!list || !tzFilteredZones.length) { tzActiveIdx = -1; return; }
+    const n = tzFilteredZones.length;
+    tzActiveIdx = ((idx % n) + n) % n;
+    const opts = list.querySelectorAll(".tz-opt");
+    opts.forEach((el, i) => {
+      const on = i === tzActiveIdx;
+      el.classList.toggle("is-active", on);
+      el.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const cur = opts[tzActiveIdx];
+    if (cur && input) input.setAttribute("aria-activedescendant", cur.id);
+    if (cur && scroll) cur.scrollIntoView?.({ block: "nearest" });
+  }
+  function openDisplayZoneList({ showAll = false } = {}) {
+    const input = $("#display-zone");
+    const list = $("#display-zone-list");
+    if (!input || !list) return;
+    const curZone = displayClock.canonical(input.value.trim()) || displayClock.zone;
+    const query = showAll ? "" : input.value.trim();
+    tzFilteredZones = filterDisplayZones(query);
+    if (!tzFilteredZones.length) {
+      list.innerHTML = `<div class="tz-empty" role="status">${esc(tx("tz.noMatch", "无匹配时区"))}</div>`;
+      tzActiveIdx = -1;
+      setDisplayZoneExpanded(true);
+      return;
+    }
+    list.innerHTML = tzFilteredZones.map((z, i) => {
+      const sel = z === curZone;
+      return `<button type="button" class="tz-opt${sel ? " is-selected" : ""}" id="tz-opt-${i}" role="option" aria-selected="${sel ? "true" : "false"}" data-zone="${esc(z)}" tabindex="-1"><span class="tz-opt-label">${esc(z)}</span><svg class="tz-opt-ck" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+    }).join("");
+    setDisplayZoneExpanded(true);
+    const selIdx = tzFilteredZones.indexOf(curZone);
+    if (showAll && selIdx >= 0) {
+      setDisplayZoneActive(selIdx, { scroll: true });
+    } else {
+      setDisplayZoneActive(0, { scroll: true });
+    }
+  }
+  function toggleDisplayZoneList() {
+    const list = $("#display-zone-list");
+    const input = $("#display-zone");
+    if (!list) return;
+    if (!list.hidden) {
+      closeDisplayZoneList();
+    } else {
+      openDisplayZoneList({ showAll: true });
+      input?.focus?.();
+    }
+  }
+  function saveDisplayZoneFromInput(auto = false) {
+    const input = $("#display-zone");
+    const raw = auto ? "" : (input?.value || "").trim();
+    const zone = raw && displayClock.canonical(raw);
+    if (raw && !zone) { toast(tx("tz.invalid"), "attn"); input?.focus?.(); return; }
+    changeDisplayZone(zone);
+    renderPrefs();
+  }
+  $("#prefs-body")?.addEventListener("mousedown", (e) => {
+    if (e.target.closest?.(".tz-opt, [data-zone-toggle]")) e.preventDefault();
+  });
+  $("#prefs-body")?.addEventListener("focusin", (e) => {
+    if (e.target?.id === "display-zone") {
+      const val = e.target.value.trim();
+      const isExact = !val || !!displayClock.canonical(val);
+      openDisplayZoneList({ showAll: isExact });
+    }
+  });
+  document.addEventListener("mousedown", (e) => {
+    const list = $("#display-zone-list");
+    if (list && !list.hidden && !e.target.closest?.("[data-tz-combo]")) {
+      closeDisplayZoneList();
+    }
+  });
+
   $("#prefs-body")?.addEventListener("input", (e) => {
     const input = e.target;
     if (!input) return;
+    if (input.id === "display-zone") {
+      openDisplayZoneList({ showAll: false });
+      return;
+    }
     if (input.id === "prefs-phrase-custom") {
       const val = normalizeThinkingPhraseRaw(input.value);
       if (input.value !== val) input.value = val;
@@ -694,6 +839,42 @@
     if (errEl && v.ok) errEl.textContent = "";
   });
   $("#prefs-body")?.addEventListener("keydown", (e) => {
+    if (e.target?.id === "display-zone") {
+      const list = $("#display-zone-list");
+      const open = !!(list && !list.hidden);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!open) openDisplayZoneList({ showAll: !e.target.value.trim() || !!displayClock.canonical(e.target.value.trim()) });
+        else if (tzFilteredZones.length) setDisplayZoneActive(tzActiveIdx + 1);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!open) openDisplayZoneList({ showAll: !e.target.value.trim() || !!displayClock.canonical(e.target.value.trim()) });
+        else if (tzFilteredZones.length) setDisplayZoneActive(tzActiveIdx - 1);
+        return;
+      }
+      if (e.key === "Escape") {
+        if (open) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeDisplayZoneList();
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        if (open && tzActiveIdx >= 0 && tzFilteredZones[tzActiveIdx]) {
+          e.target.value = tzFilteredZones[tzActiveIdx];
+          closeDisplayZoneList();
+        } else {
+          closeDisplayZoneList();
+          saveDisplayZoneFromInput(false);
+        }
+        return;
+      }
+      return;
+    }
     if (e.target?.id !== "prefs-delegate-label") return;
     if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
@@ -712,6 +893,11 @@
     }
   });
   $("#prefs-body")?.addEventListener("focusout", (e) => {
+    if (e.target?.id === "display-zone") {
+      const next = e.relatedTarget;
+      if (!next || !next.closest?.("[data-tz-combo]")) closeDisplayZoneList();
+      return;
+    }
     if (e.target?.id === "prefs-phrase-custom") {
       flushPhraseCustomHubSync();
     }

@@ -296,7 +296,11 @@ func (s *Server) superPeersList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hubID, hubName, enabled := pm.Identity()
-	peers, err := pm.ListViews()
+	loc, ok := displayLocation(w, r, pm.now().Location())
+	if !ok {
+		return
+	}
+	peers, err := pm.listViewsIn(loc)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

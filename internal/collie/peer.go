@@ -1877,13 +1877,19 @@ func (pm *PeerManager) UnblockHub(hubID string) (bool, error) {
 }
 
 func (pm *PeerManager) todayCountsByPeer() map[string]int {
+	return pm.dayCountsByPeer(nil)
+}
+func (pm *PeerManager) dayCountsByPeer(loc *time.Location) map[string]int {
 	out := map[string]int{}
 	if pm == nil || pm.db == nil {
 		return out
 	}
 	now := pm.now()
-	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
-	rows, err := pm.db.Query(`SELECT peer_id, COUNT(*) FROM peer_messages WHERE created_at >= ? GROUP BY peer_id`, dayStart)
+	if loc != nil {
+		now = now.In(loc)
+	}
+	dayStart := localDayStart(now.Year(), now.Month(), now.Day(), now.Location())
+	rows, err := pm.db.Query(`SELECT peer_id, COUNT(*) FROM peer_messages WHERE created_at >= ? AND created_at < ? GROUP BY peer_id`, dayStart.Unix(), nextDisplayDay(dayStart).Unix())
 	if err != nil {
 		return out
 	}
@@ -2069,12 +2075,13 @@ func applyPendingRepairToView(v *PeerView, repair *peerPendingRepair) {
 	}
 }
 
-func (pm *PeerManager) ListViews() ([]PeerView, error) {
+func (pm *PeerManager) ListViews() ([]PeerView, error) { return pm.listViewsIn(nil) }
+func (pm *PeerManager) listViewsIn(loc *time.Location) ([]PeerView, error) {
 	list, err := pm.ListPeers()
 	if err != nil {
 		return nil, err
 	}
-	counts := pm.todayCountsByPeer()
+	counts := pm.dayCountsByPeer(loc)
 	outboxCounts := pm.outboxCountsByPeer()
 	repairs := pm.listPendingRepairs()
 	out := make([]PeerView, 0, len(list))

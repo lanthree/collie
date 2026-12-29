@@ -874,7 +874,16 @@
       default: return spec;
     }
   }
-  const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  let timerClockSeq = 0;
+  async function suggestHubClock(which, form) {
+    const seq = ++timerClockSeq, before = form.at.value;
+    try {
+      const data = await api("/api/super/timers?clock=" + which);
+      if (seq !== timerClockSeq || !timerModal.open) return;
+      if (data.zone) setText($("#tm-hub-clock"), tx("tz.hubClock", "", { zone: data.zone }));
+      if (form.at.value === before && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(data.at || "")) {form.at.value = data.at; syncTimerForm(form);}
+    } catch { /* Keep manual Hub-wall input available when offline. */ }
+  }
   // The spec the timer form describes, or an error to show.
   function timerSpec(f) {
     const mode = f.dataset.mode, clock = f.clock.value;
@@ -893,7 +902,7 @@
     }
     const at = f.at.value;
     if (!at) return { err: tx("timer.errAt", "选一个日期和时间") };
-      if (new Date(at) <= new Date()) return { err: tx("timer.errPast", "这个时间已经过去了") };
+    // Only the executing Hub can validate this civil time against its clock.
     return { spec: `at ${at.replace("T", " ")}` };
   }
   function syncTimerForm(f) {
@@ -925,13 +934,13 @@
   }
   function openTimerModal() {
     if (!timerModal || !timerForm) return;
-    const soon = new Date(Date.now() + 60 * 60 * 1000); soon.setMinutes(0, 0, 0);
+    setText($("#tm-hub-clock"), "");
     timerForm.reset();
     timerForm.dataset.mode = "weekdays";
     timerForm.clock.value = "09:00";
     timerForm.every_n.value = "2";
     timerForm.every_u.value = "h";
-    timerForm.at.value = localStamp(soon);
+    timerForm.at.value = "";
     timerForm.text.value = "";
     timerForm.querySelectorAll(".tm-days button").forEach((b, i) => b.classList.toggle("on", i === 0));
     const liveWorkers = (__S.sup.workers || []).filter((w) => !w.ended);
@@ -947,6 +956,7 @@
     syncTimerForm(timerForm);
     timerModal.removeAttribute("data-closing");
     if (!timerModal.open) timerModal.showModal();
+    suggestHubClock("60", timerForm);
     const tmBody = timerModal.querySelector(".tm-sheet-body");
     if (tmBody) tmBody.scrollTop = 0;
   }
@@ -1006,10 +1016,7 @@
       if (b.dataset.mode) timerForm.dataset.mode = b.dataset.mode;
       if (b.dataset.day) b.classList.toggle("on");
       if (b.dataset.at) {
-        let d = new Date();
-        if (b.dataset.at === "am") { d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); }
-        else d = new Date(d.getTime() + +b.dataset.at * 60000);
-        timerForm.at.value = localStamp(d);
+        suggestHubClock(b.dataset.at, timerForm);
       }
       syncTimerForm(timerForm);
     });
@@ -1024,7 +1031,7 @@
       const btn = $("#tm-modal-submit");
       if (btn) btn.disabled = true;
       try {
-        await api("/api/super/timers", { body: { spec: r.spec, text, target: timerForm.target.value, owner: "you" } });
+        await api("/api/super/timers", { body: { spec: r.spec, require_future: true, text, target: timerForm.target.value, owner: "you" } });
         toast(tx("timer.addedToast", "已添加：{spec}", { spec: describeSpec(r.spec) }));
         await closeTimerModal("ok");
         loadAuto();
@@ -1054,12 +1061,9 @@
       : (k || tx("timer.runSt.silent", "静默"));
   }
   function formatTimerRunClock(iso) {
-    const d = iso ? new Date(iso) : null;
-    if (!d || isNaN(d.getTime())) return "";
-    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-    const now = new Date();
-    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-    return sameDay ? hm : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+    const key = localCalendarDayKey(iso); if (!key) return "";
+    const hm = formatHHMM24(iso);
+    return key === localCalendarDayKey(Date.now()) ? hm : `${key.slice(5)} ${hm}`;
   }
   function renderTimerRunsHTML(runs, key) {
     if (!Array.isArray(runs) || runs.length === 0) return "";
@@ -1398,7 +1402,7 @@
     const wrRuns = renderTimerRunsHTML(routineRunsMap?.weekly_review, "routine:weekly_review");
     const sfRuns = renderTimerRunsHTML(routineRunsMap?.stale_follow, "routine:stale_follow");
     const pcRuns = renderTimerRunsHTML(routineRunsMap?.proactive_checkin, "routine:proactive_checkin");
-    const rowsHTML = `<div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
+    const rowsHTML = `<p class="muted">${esc(tx("tz.execution"))}</p><div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
         <div class="set-routine-row${mb.enabled ? " is-on" : ""}${mbRuns ? " has-runs" : ""}">
           <div class="set-routine-copy">
             <label class="set-routine-title" for="routine-morning-enabled">${esc(tx("set.morningTitle", "每日晨报"))}</label>
@@ -2356,7 +2360,7 @@
         <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
         <div class="set-grid">
           <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${(() => { const cur = s.rotate_pct || 75; const opts = [50, 60, 70, 75, 80]; if (cur > 0 && !opts.includes(cur)) { opts.push(cur); opts.sort((a, b) => a - b); } opts.push(-1); return opts.map((p) => `<option value="${p}" ${cur === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join(""); })()}</select><small>${esc(tx("set.rotateHelp", "窗口大小按当前模型动态计算"))}</small></label>
-          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
+          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))} · ${esc(tx("tz.execution"))}</small></label>
         </div>
         <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒、主动参谋已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
         <div class="set-mem-io">
@@ -2989,7 +2993,8 @@
   function memZipStamp() {
     const d = new Date();
     const p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    const parts = displayClock.parts(+d);
+    return `${parts.ymd.replace(/-/g, "")}-${parts.hm.replace(":", "")}${p(d.getUTCSeconds())}`;
   }
   async function exportMemoryZipUI(btn) {
     if (!btn || btn.disabled) return;
