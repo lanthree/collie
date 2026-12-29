@@ -626,6 +626,11 @@ progress.q-ring.is-unavailable {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+.qp-refresh svg {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  stroke-width: 2;
+}
 .qp-refresh.is-spinning svg {
   animation: q-spin .75s linear infinite;
 }

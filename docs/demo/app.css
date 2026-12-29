@@ -12682,7 +12682,7 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
 }
 .launch-seg {
   display: grid; grid-template-columns: 1fr 1fr; gap: 3px;
-  padding: 3px; margin-bottom: 14px;
+  padding: 3px; margin: 4px 20px 14px;
   border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line);
 }
 .launch-seg-btn {
@@ -29919,12 +29919,10 @@ img.av-bitmap { object-fit: cover; }
 .turn > .msg.assistant {
   align-self: stretch;
   min-width: 0;
-  font-size: 14.5px;
   line-height: 1.72;
   color: var(--fg);
 }
 .turn > .msg.assistant.is-interim {
-  font-size: 14px;
   line-height: 1.65;
   color: var(--fg);
 }
