@@ -1312,16 +1312,27 @@ func applyAgyModelCapabilities(info *ModelInfo, defaultSetting string) {
 // It injects headless browser-suppression environment variables and cancels
 // immediately if agy emits an interactive sign-in prompt on stderr.
 func fetchAgyModels(ctx context.Context, bin string) ([]ModelOpt, error) {
+	return fetchAgyModelsWithOverride(ctx, bin, nil, nil)
+}
+
+func fetchAgyModelsWithOverride(ctx context.Context, bin string, prefixArgs []string, env map[string]string) ([]ModelOpt, error) {
 	if bin == "" {
 		return nil, nil
 	}
 	mctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(mctx, bin, "models")
+	cmdArgs := make([]string, 0, len(prefixArgs)+1)
+	cmdArgs = append(cmdArgs, prefixArgs...)
+	cmdArgs = append(cmdArgs, "models")
+	cmd := exec.CommandContext(mctx, bin, cmdArgs...)
 	if d := darwinSafeSubprocessDir(""); d != "" {
 		cmd.Dir = d
 	}
-	cmd.Env = agyHeadlessEnv(os.Environ())
+	baseEnv := os.Environ()
+	if len(env) > 0 {
+		baseEnv = mergePluginEnv(baseEnv, env)
+	}
+	cmd.Env = agyHeadlessEnv(baseEnv)
 	cmd.WaitDelay = 500 * time.Millisecond
 	var stdout bytes.Buffer
 	stderrWatcher := newAgyAuthPromptWatcher(cancel)
@@ -1360,14 +1371,29 @@ func fetchAgyModelsForHome(ctx context.Context, bin, home string) ([]ModelOpt, e
 
 func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
 	info.Efforts = []string{}
-	bin := findBin("agy", s.home)
+	bin := ""
+	var prefixArgs []string
+	var env map[string]string
+	overridden := false
+	if ov, _, ok := s.effectiveEngineOverride("agy"); ok && strings.TrimSpace(ov.Command) != "" {
+		overridden = true
+		bin = resolvePluginCommand(strings.TrimSpace(ov.Command), s.home)
+		for _, a := range ov.Args {
+			if t := strings.TrimSpace(a); t != "" {
+				prefixArgs = append(prefixArgs, t)
+			}
+		}
+		env = cloneStringMap(ov.Env)
+	} else {
+		bin = findBin("agy", s.home)
+	}
 	if bin == "" {
 		return
 	}
-	if !agyCredentialState(s.home).hasCreds {
+	if !overridden && !agyCredentialState(s.home).hasCreds {
 		return
 	}
-	models, err := fetchAgyModels(ctx, bin)
+	models, err := fetchAgyModelsWithOverride(ctx, bin, prefixArgs, env)
 	if err != nil {
 		log.Printf("agy models probe failed: %v", err)
 		return

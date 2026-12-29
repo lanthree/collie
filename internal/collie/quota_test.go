@@ -3,11 +3,13 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3123,5 +3125,488 @@ func TestQuotaRecentWorkerUsageSSEBroadcast(t *testing.T) {
 	display := snap.RecentWorkerUsage[0].Display
 	if display == nil || display.Kind != "codex" || display.Pool != 0 || display.Window != 0 || snap.Agents[0].Display == nil {
 		t.Fatalf("SSE event missing agent/worker quota display: %s", updFrame.data)
+	}
+}
+
+func TestCollectAgyEngineOverride(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("AGY_ADC_AUTH", "")
+
+	home := t.TempDir()
+	dataDir := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default agy binary (writes marker and returns 42% remaining).
+	defaultHitFile := filepath.Join(home, "default.hit")
+	defaultArgsFile := filepath.Join(home, "default.args")
+	defaultBin := filepath.Join(binDir, "agy-default")
+	defaultScript := "#!/bin/sh\n" +
+		"echo hit >> \"" + defaultHitFile + "\"\n" +
+		"printf '%s\\n' \"$@\" > \"" + defaultArgsFile + "\"\n" +
+		"printf '{\"status\":\"OK\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini\",\"buckets\":[{\"id\":\"5h\",\"name\":\"5h\",\"window\":\"5h\",\"remaining_fraction\":0.42}]}]}}}\\n'\n"
+	if err := os.WriteFile(defaultBin, []byte(defaultScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Override agy wrapper (writes args & env, returns 91% remaining).
+	overrideHitFile := filepath.Join(home, "override.hit")
+	overrideArgsFile := filepath.Join(home, "override.args")
+	overrideEnvFile := filepath.Join(home, "override.env")
+	overrideBin := filepath.Join(binDir, "agy-custom")
+	overrideScript := "#!/bin/sh\n" +
+		"echo hit >> \"" + overrideHitFile + "\"\n" +
+		"printf '%s\\n' \"$@\" > \"" + overrideArgsFile + "\"\n" +
+		"printf 'CUSTOM_TAG=%s\\nNO_OPEN_BROWSER=%s\\nBROWSER=%s\\n' \"$CUSTOM_TAG\" \"$NO_OPEN_BROWSER\" \"$BROWSER\" > \"" + overrideEnvFile + "\"\n" +
+		"printf '{\"status\":\"OK\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini\",\"buckets\":[{\"id\":\"5h\",\"name\":\"5h\",\"window\":\"5h\",\"remaining_fraction\":0.91}]}]}}}\\n'\n"
+	if err := os.WriteFile(overrideBin, []byte(overrideScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wire binCache for default "agy" to defaultBin and restore after test.
+	prevBin, hadBin := binCache.Load("agy")
+	binCache.Store("agy", defaultBin)
+	t.Cleanup(func() {
+		if hadBin {
+			binCache.Store("agy", prevBin)
+		} else {
+			binCache.Delete("agy")
+		}
+	})
+
+	// Build a minimal Server + Super so we exercise the real Server.quotaMgr() -> effectiveEngineOverride wiring.
+	sp := &Super{
+		dir: dataDir,
+		st:  &State{Settings: Settings{}},
+	}
+	srv := &Server{
+		home:    home,
+		dataDir: dataDir,
+		sup:     sp,
+	}
+	sp.s = srv
+
+	t.Run("configured Settings.EngineOverrides uses ~/path, prefix args, and env instead of default agy", func(t *testing.T) {
+		_ = os.Remove(defaultHitFile)
+		_ = os.Remove(overrideHitFile)
+		_ = os.Remove(overrideArgsFile)
+		_ = os.Remove(overrideEnvFile)
+
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+			"agy": {
+				Command: "~/bin/agy-custom",
+				Args:    []string{"--profile", "corp", "--region=us"},
+				Env: map[string]string{
+					"CUSTOM_TAG": "from-override",
+					"BROWSER":    "/usr/bin/open", // must still be clamped by agyHeadlessEnv
+				},
+			},
+		}
+		sp.mu.Unlock()
+
+		// Note: no ~/.gemini/antigravity-cli/antigravity-oauth-token in home; override wrapper must still run.
+		qm := srv.quotaMgr()
+		detected := qm.detect()
+		if !slices.Contains(detected, "agy") {
+			t.Fatalf("expected detect() to include agy via override, got %v", detected)
+		}
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "ok" || len(ag.Pools) != 1 || ag.Pools[0].Windows[0].RemainingPct != 91 {
+			t.Fatalf("expected override agy quota 91%%, got %+v", ag)
+		}
+		if _, err := os.Stat(defaultHitFile); err == nil {
+			t.Fatal("default agy must NOT be invoked when EngineOverrides.agy is configured")
+		}
+		argsRaw, err := os.ReadFile(overrideArgsFile)
+		if err != nil {
+			t.Fatalf("read override args: %v", err)
+		}
+		gotArgs := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+		wantArgs := []string{"--profile", "corp", "--region=us", "-p", "/usage", "--output-format", "json"}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("override args = %v, want %v", gotArgs, wantArgs)
+		}
+		envRaw, err := os.ReadFile(overrideEnvFile)
+		if err != nil {
+			t.Fatalf("read override env: %v", err)
+		}
+		envDump := string(envRaw)
+		for _, want := range []string{"CUSTOM_TAG=from-override\n", "NO_OPEN_BROWSER=1\n", "BROWSER=false\n"} {
+			if !strings.Contains(envDump, want) {
+				t.Fatalf("override env missing %q; got:\n%s", want, envDump)
+			}
+		}
+	})
+
+	t.Run("configured override with absolute path works even when default agy is absent", func(t *testing.T) {
+		_ = os.Remove(overrideHitFile)
+		binCache.Store("agy", "")
+		t.Cleanup(func() { binCache.Store("agy", defaultBin) })
+
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+			"agy": {Command: overrideBin, Args: []string{"--abs"}},
+		}
+		sp.mu.Unlock()
+
+		qm := srv.quotaMgr()
+		if !slices.Contains(qm.detect(), "agy") {
+			t.Fatalf("expected detect() to include agy when default agy is missing but override exists")
+		}
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "ok" || len(ag.Pools) != 1 || ag.Pools[0].Windows[0].RemainingPct != 91 {
+			t.Fatalf("expected override agy quota 91%%, got %+v", ag)
+		}
+	})
+
+	t.Run("configured missing override returns error and does not fall back to default agy", func(t *testing.T) {
+		_ = os.Remove(defaultHitFile)
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+			"agy": {Command: filepath.Join(binDir, "does-not-exist-agy")},
+		}
+		sp.mu.Unlock()
+
+		qm := srv.quotaMgr()
+		if !slices.Contains(qm.detect(), "agy") {
+			t.Fatalf("expected detect() to include agy when override is explicitly configured")
+		}
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "error" || !strings.Contains(ag.Note, "覆盖命令") {
+			t.Fatalf("expected missing override error, got %+v", ag)
+		}
+		if _, err := os.Stat(defaultHitFile); err == nil {
+			t.Fatal("must NOT silently fall back to default agy when configured override command is missing")
+		}
+	})
+
+	t.Run("file-based builtin override ~/.collie/agents/agy.json is respected", func(t *testing.T) {
+		_ = os.Remove(defaultHitFile)
+		_ = os.Remove(overrideHitFile)
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = nil
+		sp.mu.Unlock()
+
+		fileDataDir := t.TempDir()
+		agentsDir := filepath.Join(fileDataDir, "agents")
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifest := fmt.Sprintf(`{"id":"agy","label":"Custom Agy","protocol":"tui","command":%q,"args":["--from-file"]}`, overrideBin)
+		if err := os.WriteFile(filepath.Join(agentsDir, "agy.json"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		qm := newQuotaManager(home, fileDataDir)
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "ok" || len(ag.Pools) != 1 || ag.Pools[0].Windows[0].RemainingPct != 91 {
+			t.Fatalf("expected file override agy quota 91%%, got %+v", ag)
+		}
+		argsRaw, err := os.ReadFile(overrideArgsFile)
+		if err != nil {
+			t.Fatalf("read override args: %v", err)
+		}
+		gotArgs := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+		wantArgs := []string{"--from-file", "-p", "/usage", "--output-format", "json"}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("file override args = %v, want %v", gotArgs, wantArgs)
+		}
+	})
+
+	t.Run("unconfigured override falls back to default agy", func(t *testing.T) {
+		_ = os.Remove(defaultHitFile)
+		_ = os.Remove(defaultArgsFile)
+		_ = os.Remove(overrideHitFile)
+
+		// Create local credential file so default agy precheck passes.
+		agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(agyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agyDir, "antigravity-oauth-token"), []byte("dummy-token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = nil
+		sp.mu.Unlock()
+
+		qm := srv.quotaMgr()
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "ok" || len(ag.Pools) != 1 || ag.Pools[0].Windows[0].RemainingPct != 42 {
+			t.Fatalf("expected default agy quota 42%%, got %+v", ag)
+		}
+		if _, err := os.Stat(overrideHitFile); err == nil {
+			t.Fatal("override binary must NOT be called when EngineOverrides.agy is unconfigured")
+		}
+		argsRaw, err := os.ReadFile(defaultArgsFile)
+		if err != nil {
+			t.Fatalf("read default args: %v", err)
+		}
+		gotArgs := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+		wantArgs := []string{"-p", "/usage", "--output-format", "json"}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("default agy args = %v, want %v", gotArgs, wantArgs)
+		}
+	})
+
+	t.Run("changing override command invalidates previous agy backoff immediately", func(t *testing.T) {
+		failBin := filepath.Join(binDir, "agy-fail-auth")
+		failScript := "#!/bin/sh\necho 'Authentication required. Please visit the URL to log in:' >&2\nsleep 2\n"
+		if err := os.WriteFile(failBin, []byte(failScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		qm := srv.quotaMgr()
+		qm.now = func() time.Time { return now }
+		qm.agyFailureBackoff = 30 * time.Minute
+
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+			"agy": {Command: failBin},
+		}
+		sp.mu.Unlock()
+
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "degraded" || ag.Plan != "未登录" {
+			t.Fatalf("expected degraded/未登录 from failing override, got %+v", ag)
+		}
+
+		// Switching override to working overrideBin within the 30m backoff window must re-probe immediately.
+		sp.mu.Lock()
+		sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+			"agy": {Command: overrideBin},
+		}
+		sp.mu.Unlock()
+
+		now = now.Add(1 * time.Minute)
+		ag = qm.collectAgy(context.Background())
+		if ag.Status != "ok" || len(ag.Pools) != 1 || ag.Pools[0].Windows[0].RemainingPct != 91 {
+			t.Fatalf("expected backoff invalidation after override change, got %+v", ag)
+		}
+	})
+}
+
+func TestQuotaEngineOverrideAllCLIs(t *testing.T) {
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	customDir := filepath.Join(home, "wrappers")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir()) // ensure default codex/claude/cursor-agent are absent
+	for _, b := range []string{"codex", "claude", "cursor-agent"} {
+		prev, had := binCache.Load(b)
+		binCache.Delete(b)
+		bCopy := b
+		t.Cleanup(func() {
+			if had {
+				binCache.Store(bCopy, prev)
+			} else {
+				binCache.Delete(bCopy)
+			}
+		})
+	}
+
+	// 1. Mock codex wrapper answering JSON-RPC initialize + account/rateLimits/read
+	codexArgsFile := filepath.Join(home, "codex.args")
+	codexEnvFile := filepath.Join(home, "codex.env")
+	codexBin := filepath.Join(customDir, "codex-wrap")
+	codexScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+printf '%%s' "$COLLIE_CODEX_OV" > %q
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}\n' ;;
+    *'"id":2'*) printf '{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"planType":"plus","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1893456000}}}}\n'; break ;;
+  esac
+done
+`, codexArgsFile, codexEnvFile)
+	if err := os.WriteFile(codexBin, []byte(codexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Mock claude wrapper answering `auth status`
+	claudeArgsFile := filepath.Join(home, "claude.args")
+	claudeEnvFile := filepath.Join(home, "claude.env")
+	claudeBin := filepath.Join(customDir, "claude-wrap")
+	claudeScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+printf '%%s' "$COLLIE_CLAUDE_OV" > %q
+printf '{"loggedIn":true,"subscriptionType":"max"}\n'
+`, claudeArgsFile, claudeEnvFile)
+	if err := os.WriteFile(claudeBin, []byte(claudeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Mock cursor wrapper answering `status`
+	cursorArgsFile := filepath.Join(home, "cursor.args")
+	cursorEnvFile := filepath.Join(home, "cursor.env")
+	cursorBin := filepath.Join(customDir, "cursor-wrap")
+	cursorScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+printf '%%s' "$COLLIE_CURSOR_OV" > %q
+printf 'Logged in as test-user\n'
+`, cursorArgsFile, cursorEnvFile)
+	if err := os.WriteFile(cursorBin, []byte(cursorScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &Super{
+		dir: collieDir,
+		st: &State{
+			Settings: Settings{
+				EngineOverrides: map[string]EngineLaunchOverride{
+					"codex":  {Command: "~/wrappers/codex-wrap", Args: []string{"--profile", "corp"}, Env: map[string]string{"COLLIE_CODEX_OV": "ok-codex"}},
+					"claude": {Command: "~/wrappers/claude-wrap", Args: []string{"--tenant", "eng"}, Env: map[string]string{"COLLIE_CLAUDE_OV": "ok-claude"}},
+					"cursor": {Command: "~/wrappers/cursor-wrap", Args: []string{"--region", "us"}, Env: map[string]string{"COLLIE_CURSOR_OV": "ok-cursor"}},
+				},
+			},
+		},
+	}
+	srv := &Server{home: home, sup: sp}
+	qm := srv.quotaMgr()
+
+	detected := qm.detectAgents()
+	for _, want := range []string{"codex", "claude", "cursor"} {
+		if !slices.Contains(detected, want) {
+			t.Fatalf("detectAgents() = %v, expected %q to be detected via override", detected, want)
+		}
+	}
+
+	codexQ := qm.collectCodex(context.Background())
+	if codexQ.Status != "ok" || len(codexQ.Pools) == 0 || codexQ.Pools[0].Windows[0].RemainingPct != 75 {
+		t.Fatalf("collectCodex override got %+v, want status=ok remaining=75%%", codexQ)
+	}
+	if b, _ := os.ReadFile(codexEnvFile); string(b) != "ok-codex" {
+		t.Fatalf("codex override env = %q, want ok-codex", string(b))
+	}
+	if b, _ := os.ReadFile(codexArgsFile); !slices.Equal(strings.Split(strings.TrimSpace(string(b)), "\n"), []string{"--profile", "corp", "app-server", "--listen", "stdio://"}) {
+		t.Fatalf("codex override args = %q", string(b))
+	}
+
+	claudeQ := qm.collectClaude(context.Background())
+	if claudeQ.Status != "optin" || !strings.Contains(claudeQ.Plan, "Max") {
+		t.Fatalf("collectClaude override got %+v, want status=optin Plan containing Max", claudeQ)
+	}
+	if b, _ := os.ReadFile(claudeEnvFile); string(b) != "ok-claude" {
+		t.Fatalf("claude override env = %q, want ok-claude", string(b))
+	}
+	if b, _ := os.ReadFile(claudeArgsFile); !slices.Equal(strings.Split(strings.TrimSpace(string(b)), "\n"), []string{"--tenant", "eng", "auth", "status"}) {
+		t.Fatalf("claude override args = %q", string(b))
+	}
+
+	cursorQ := qm.collectCursor(context.Background())
+	if cursorQ.Status != "external" || cursorQ.Plan != "CLI 已登录" {
+		t.Fatalf("collectCursor override got %+v, want status=external Plan=CLI 已登录", cursorQ)
+	}
+	if b, _ := os.ReadFile(cursorEnvFile); string(b) != "ok-cursor" {
+		t.Fatalf("cursor override env = %q, want ok-cursor", string(b))
+	}
+	if b, _ := os.ReadFile(cursorArgsFile); !slices.Equal(strings.Split(strings.TrimSpace(string(b)), "\n"), []string{"--region", "us", "status"}) {
+		t.Fatalf("cursor override args = %q", string(b))
+	}
+
+	// Missing override command must return error rather than silently empty.
+	sp.mu.Lock()
+	sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+		"codex":  {Command: filepath.Join(home, "missing-codex")},
+		"claude": {Command: filepath.Join(home, "missing-claude")},
+		"cursor": {Command: filepath.Join(home, "missing-cursor")},
+	}
+	sp.mu.Unlock()
+	if q := qm.collectCodex(context.Background()); q.Status != "error" || !strings.Contains(q.Note, "missing-codex") {
+		t.Fatalf("expected missing codex override error, got %+v", q)
+	}
+	if q := qm.collectClaude(context.Background()); q.Status != "error" || !strings.Contains(q.Note, "missing-claude") {
+		t.Fatalf("expected missing claude override error, got %+v", q)
+	}
+	if q := qm.collectCursor(context.Background()); q.Status != "error" || !strings.Contains(q.Note, "missing-cursor") {
+		t.Fatalf("expected missing cursor override error, got %+v", q)
+	}
+}
+
+func TestAgyModelsEngineOverride(t *testing.T) {
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	customDir := filepath.Join(home, "custom-bin")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir()) // no default agy on PATH and no ~/.gemini creds
+	prevAgy, hadAgy := binCache.Load("agy")
+	binCache.Delete("agy")
+	t.Cleanup(func() {
+		if hadAgy {
+			binCache.Store("agy", prevAgy)
+		} else {
+			binCache.Delete("agy")
+		}
+	})
+
+	argsFile := filepath.Join(home, "agy-models.args")
+	envFile := filepath.Join(home, "agy-models.env")
+	overrideBin := filepath.Join(customDir, "agy-models-wrap")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+printf '%%s' "$COLLIE_AGY_MODELS_ENV" > %q
+printf 'gemini-3-pro\tGemini 3 Pro\nclaude-sonnet-4\tClaude Sonnet 4\n'
+`, argsFile, envFile)
+	if err := os.WriteFile(overrideBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &Super{
+		dir: collieDir,
+		st: &State{
+			Settings: Settings{
+				EngineOverrides: map[string]EngineLaunchOverride{
+					"agy": {
+						Command: "~/custom-bin/agy-models-wrap",
+						Args:    []string{"--gateway", "internal"},
+						Env:     map[string]string{"COLLIE_AGY_MODELS_ENV": "models-ok"},
+					},
+				},
+			},
+		},
+	}
+	srv := &Server{home: home, sup: sp}
+
+	info := &ModelInfo{}
+	srv.agyModels(context.Background(), info)
+	if len(info.Models) != 2 || info.Models[0].ID != "gemini-3-pro" || info.Models[1].ID != "claude-sonnet-4" {
+		t.Fatalf("agyModels via Settings.EngineOverrides got %+v", info.Models)
+	}
+	if b, _ := os.ReadFile(envFile); string(b) != "models-ok" {
+		t.Fatalf("agyModels env = %q, want models-ok", string(b))
+	}
+	if b, _ := os.ReadFile(argsFile); !slices.Equal(strings.Split(strings.TrimSpace(string(b)), "\n"), []string{"--gateway", "internal", "models"}) {
+		t.Fatalf("agyModels args = %q", string(b))
+	}
+
+	// File-based ~/.collie/agents/agy.json builtin override should also work when Settings.EngineOverrides is empty.
+	sp.mu.Lock()
+	sp.st.Settings.EngineOverrides = nil
+	sp.mu.Unlock()
+	agentsDir := filepath.Join(collieDir, "agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"id":"agy","protocol":"tui","command":%q,"args":["--from-file"],"env":{"COLLIE_AGY_MODELS_ENV":"file-ok"}}`, overrideBin)
+	if err := os.WriteFile(filepath.Join(agentsDir, "agy.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info2 := &ModelInfo{}
+	srv.agyModels(context.Background(), info2)
+	if len(info2.Models) != 2 {
+		t.Fatalf("agyModels via ~/.collie/agents/agy.json got %+v", info2.Models)
+	}
+	if b, _ := os.ReadFile(envFile); string(b) != "file-ok" {
+		t.Fatalf("agyModels file override env = %q, want file-ok", string(b))
 	}
 }
