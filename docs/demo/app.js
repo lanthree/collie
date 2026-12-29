@@ -52781,7 +52781,341 @@
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeRichFloatActs();
   });
+  const shellRunnerState = new WeakMap();
+  const ICON_SHELL_PLAY = `<svg class="ico md-run-svg" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 2.2v7.6L9.8 6 3 2.2Z"/></svg>`;
+  const ICON_SHELL_STOP = `<svg class="ico md-run-svg" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.6" y="2.6" width="6.8" height="6.8" rx="1.1" fill="currentColor"/></svg>`;
+
+  function fmtShellDur(ms) {
+    const v = Math.max(0, Number(ms) || 0);
+    if (v < 1000) return `${Math.max(0.1, v / 1000).toFixed(1)}s`;
+    if (v < 60000) return `${(v / 1000).toFixed(1)}s`;
+    const m = Math.floor(v / 60000);
+    const s = ((v % 60000) / 1000).toFixed(0);
+    return `${m}m${s}s`;
+  }
+
+  function syncShellRunButton(block, running) {
+    const btn = block?.querySelector?.("[data-run-code]");
+    if (!btn) return;
+    btn.classList.toggle("is-running", !!running);
+    btn.setAttribute("aria-pressed", running ? "true" : "false");
+    btn.setAttribute("aria-label", running ? tx("md.stopCodeAria", "停止运行中的命令") : tx("md.runCodeAria", "运行 Shell 命令"));
+    btn.innerHTML = running
+      ? `${ICON_SHELL_STOP}<span class="md-run-lbl">${esc(tx("md.stopCode", "停止"))}</span>`
+      : `${ICON_SHELL_PLAY}<span class="md-run-lbl">${esc(tx("md.runCode", "运行"))}</span>`;
+  }
+
+  function ensureShellRunnerBox(block) {
+    let box = block.querySelector(":scope > .md-shell-runner");
+    if (box) return box;
+    box = document.createElement("div");
+    box.className = "md-shell-runner is-running";
+    box.setAttribute("data-shell-runner", "1");
+    box.innerHTML =
+      `<div class="md-shell-head">` +
+        `<div class="md-shell-meta">` +
+          `<span class="md-shell-dot" aria-hidden="true"></span>` +
+          `<span class="md-shell-status" data-shell-status>${esc(tx("md.shellRunning", "运行中…"))}</span>` +
+          `<span class="md-shell-cwd" data-shell-cwd></span>` +
+        `</div>` +
+        `<div class="md-shell-acts">` +
+          `<button type="button" class="md-shell-act" data-shell-primary>${esc(tx("md.stopCode", "停止"))}</button>` +
+          `<button type="button" class="md-shell-act" data-shell-copy>${esc(tx("md.copyOutput", "复制输出"))}</button>` +
+          `<button type="button" class="md-shell-act" data-shell-fold aria-expanded="true">${esc(tx("md.collapseOutput", "折叠"))}</button>` +
+          `<button type="button" class="md-shell-act is-close" data-shell-close aria-label="${esc(tx("md.closeOutput", "关闭输出框"))}" title="${esc(tx("md.closeOutput", "关闭输出框"))}">×</button>` +
+        `</div>` +
+      `</div>` +
+      `<div class="md-shell-body" data-shell-body><pre class="md-shell-out" data-shell-out></pre></div>`;
+    block.appendChild(box);
+    return box;
+  }
+
+  function renderShellRunnerStatus(st) {
+    const box = st?.box;
+    if (!box) return;
+    box.classList.remove("is-running", "is-done", "is-stopped", "is-error");
+    box.classList.add("is-" + st.status);
+    const statusEl = box.querySelector("[data-shell-status]");
+    const primaryBtn = box.querySelector("[data-shell-primary]");
+    if (statusEl) {
+      if (st.status === "running") {
+        statusEl.textContent = tx("md.shellRunning", "运行中…");
+      } else if (st.status === "done") {
+        statusEl.textContent = tx("md.shellDone", "已完成 · {dur}", { dur: fmtShellDur(st.durationMs) });
+      } else if (st.status === "stopped") {
+        statusEl.textContent = tx("md.shellStopped", "已停止 · {dur}", { dur: fmtShellDur(st.durationMs) });
+      } else {
+        statusEl.textContent = tx("md.shellFailed", "失败 (rc={rc}) · {dur}", { rc: st.exitCode, dur: fmtShellDur(st.durationMs) });
+      }
+    }
+    if (primaryBtn) {
+      if (st.status === "running") {
+        primaryBtn.textContent = tx("md.stopCode", "停止");
+        primaryBtn.dataset.shellMode = "stop";
+      } else {
+        primaryBtn.textContent = tx("md.rerunCode", "重跑");
+        primaryBtn.dataset.shellMode = "rerun";
+      }
+    }
+    syncShellRunButton(st.block, st.status === "running");
+  }
+
+  async function stopShellCodeBlock(block) {
+    const st = shellRunnerState.get(block);
+    if (!st || st.status !== "running" || !st.runId) return;
+    const r = routeReq(`/api/shell/run/${encodeURIComponent(st.runId)}/stop`);
+    try {
+      await authFetch(r.url, {
+        method: "POST",
+        headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {},
+        credentials: r.hub ? "omit" : "same-origin",
+      }, !!r.hub);
+    } catch {
+      toast(tx("md.shellStopFailed", "停止命令失败"), "attn");
+    }
+  }
+
+  async function runShellCodeBlock(block) {
+    if (!block) return;
+    if (window.__collieDemo) {
+      toast(tx("md.shellDemoHint", "演示模式下不支持实际执行本地命令"), "attn");
+      return;
+    }
+    const prev = shellRunnerState.get(block);
+    if (prev && prev.status === "running") {
+      await stopShellCodeBlock(block);
+      return;
+    }
+    if (prev?.abortCtrl) {
+      try { prev.abortCtrl.abort(); } catch {}
+    }
+    const command = extractCodeBlockText(block);
+    if (!command.trim()) return;
+    const defaultCwd = fileContextCwd(block) || "~";
+    const box = ensureShellRunnerBox(block);
+    const outEl = box.querySelector("[data-shell-out]");
+    const cwdEl = box.querySelector("[data-shell-cwd]");
+    const bodyEl = box.querySelector("[data-shell-body]");
+    const foldBtn = box.querySelector("[data-shell-fold]");
+    if (outEl) outEl.textContent = "";
+    if (bodyEl) bodyEl.hidden = false;
+    box.classList.remove("is-collapsed");
+    if (foldBtn) {
+      foldBtn.textContent = tx("md.collapseOutput", "折叠");
+      foldBtn.setAttribute("aria-expanded", "true");
+    }
+    if (cwdEl) {
+      cwdEl.textContent = defaultCwd;
+      cwdEl.title = defaultCwd;
+    }
+    const abortCtrl = new AbortController();
+    const st = {
+      block,
+      box,
+      runId: "",
+      status: "running",
+      exitCode: 0,
+      durationMs: 0,
+      output: "",
+      followBottom: true,
+      startedAt: Date.now(),
+      abortCtrl,
+    };
+    if (outEl && !outEl._shellScrollBound) {
+      outEl._shellScrollBound = true;
+      outEl.addEventListener("scroll", () => {
+        const cur = shellRunnerState.get(block);
+        if (!cur) return;
+        cur.followBottom = (outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight) <= 24;
+      }, { passive: true });
+    }
+    shellRunnerState.set(block, st);
+    renderShellRunnerStatus(st);
+
+    const startReq = routeReq("/api/shell/run");
+    let startData;
+    try {
+      const res = await authFetch(startReq.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(startReq.hub ? { Authorization: "Bearer " + startReq.hub.token } : {}),
+        },
+        credentials: startReq.hub ? "omit" : "same-origin",
+        body: JSON.stringify({ command, cwd: defaultCwd }),
+        signal: abortCtrl.signal,
+      }, !!startReq.hub);
+      if (res.status === 401 && !startReq.hub) { showLogin(); throw new Error("unauthorized"); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      startData = data;
+    } catch (err) {
+      if (abortCtrl.signal.aborted) return;
+      st.status = "error";
+      st.exitCode = -1;
+      st.durationMs = Date.now() - st.startedAt;
+      st.output = tx("md.shellStartFailed", "启动命令失败：{msg}", { msg: err?.message || String(err) });
+      if (outEl) outEl.textContent = st.output;
+      renderShellRunnerStatus(st);
+      return;
+    }
+
+    st.runId = startData.id || "";
+    const dispCwd = startData.display_cwd || startData.cwd || defaultCwd;
+    if (cwdEl) {
+      cwdEl.textContent = dispCwd;
+      cwdEl.title = startData.cwd || dispCwd;
+    }
+
+    const streamReq = routeReq(`/api/shell/run/${encodeURIComponent(st.runId)}/stream`);
+    try {
+      const sres = await authFetch(streamReq.url, {
+        headers: {
+          Accept: "text/event-stream",
+          ...(streamReq.hub ? { Authorization: "Bearer " + streamReq.hub.token } : {}),
+        },
+        credentials: streamReq.hub ? "omit" : "same-origin",
+        signal: abortCtrl.signal,
+      }, !!streamReq.hub);
+      if (!sres.ok || !sres.body) throw new Error(`HTTP ${sres.status}`);
+      const reader = sres.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let curEvent = "";
+      let curData = [];
+      const flushEvent = () => {
+        if (!curEvent && !curData.length) return;
+        const evName = curEvent;
+        const raw = curData.join("\n");
+        curEvent = "";
+        curData = [];
+        if (!raw) return;
+        let payload = null;
+        try { payload = JSON.parse(raw); } catch { return; }
+        if (evName === "output" && typeof payload.chunk === "string") {
+          const stickBottom = !outEl || (st.followBottom && (outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight) <= 24);
+          st.output += payload.chunk;
+          if (outEl) {
+            outEl.appendChild(document.createTextNode(payload.chunk));
+            if (stickBottom) {
+              outEl.scrollTop = outEl.scrollHeight;
+              st.followBottom = true;
+            }
+          }
+        } else if (evName === "end") {
+          st.status = payload.status || "done";
+          st.exitCode = typeof payload.exit_code === "number" ? payload.exit_code : 0;
+          st.durationMs = typeof payload.duration_ms === "number" ? payload.duration_ms : (Date.now() - st.startedAt);
+          if (payload.truncated) {
+            const note = `\n[${tx("md.shellTruncated", "输出已达内存缓冲上限，已截断后续内容")}]`;
+            const stickBottom = !outEl || (st.followBottom && (outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight) <= 24);
+            st.output += note;
+            if (outEl) {
+              outEl.appendChild(document.createTextNode(note));
+              if (stickBottom) outEl.scrollTop = outEl.scrollHeight;
+            }
+          }
+          renderShellRunnerStatus(st);
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, "");
+          buf = buf.slice(nl + 1);
+          if (line === "") {
+            flushEvent();
+          } else if (line.startsWith("event:")) {
+            curEvent = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            curData.push(line.slice(5).trim());
+          }
+        }
+      }
+      flushEvent();
+      if (st.status === "running") {
+        st.status = "done";
+        st.durationMs = Date.now() - st.startedAt;
+        renderShellRunnerStatus(st);
+      }
+    } catch (err) {
+      if (abortCtrl.signal.aborted) return;
+      if (st.status === "running") {
+        st.status = "error";
+        st.exitCode = -1;
+        st.durationMs = Date.now() - st.startedAt;
+        if (outEl && !st.output) outEl.textContent = String(err?.message || err);
+        renderShellRunnerStatus(st);
+      }
+    }
+  }
+
   document.addEventListener("click", async (ev) => {
+    const runCodeBtn = ev.target?.closest?.("[data-run-code]");
+    if (runCodeBtn) {
+      ev.preventDefault();
+      if (ev.detail > 0) runCodeBtn.blur?.();
+      const block = runCodeBtn.closest?.("[data-code-block]");
+      if (block) await runShellCodeBlock(block);
+      return;
+    }
+    const shellPrimary = ev.target?.closest?.("[data-shell-primary]");
+    if (shellPrimary) {
+      ev.preventDefault();
+      const block = shellPrimary.closest?.("[data-code-block]");
+      if (block) {
+        if (shellPrimary.dataset.shellMode === "stop") await stopShellCodeBlock(block);
+        else await runShellCodeBlock(block);
+      }
+      return;
+    }
+    const shellCopy = ev.target?.closest?.("[data-shell-copy]");
+    if (shellCopy) {
+      ev.preventDefault();
+      const block = shellCopy.closest?.("[data-code-block]");
+      const st = block ? shellRunnerState.get(block) : null;
+      const outEl = block?.querySelector?.("[data-shell-out]");
+      const txt = st ? st.output : (outEl?.textContent || "");
+      const ok = await copyText(txt);
+      if (ok) toast(tx("md.copiedOutputToast", "已复制命令输出"));
+      else toast(tx("common.copyFailed"), "attn");
+      return;
+    }
+    const shellFold = ev.target?.closest?.("[data-shell-fold]");
+    if (shellFold) {
+      ev.preventDefault();
+      const box = shellFold.closest?.("[data-shell-runner]");
+      const bodyEl = box?.querySelector?.("[data-shell-body]");
+      if (box && bodyEl) {
+        const nextCollapsed = !box.classList.contains("is-collapsed");
+        box.classList.toggle("is-collapsed", nextCollapsed);
+        bodyEl.hidden = nextCollapsed;
+        shellFold.setAttribute("aria-expanded", nextCollapsed ? "false" : "true");
+        shellFold.textContent = nextCollapsed ? tx("md.expandOutput", "展开") : tx("md.collapseOutput", "折叠");
+      }
+      return;
+    }
+    const shellClose = ev.target?.closest?.("[data-shell-close]");
+    if (shellClose) {
+      ev.preventDefault();
+      const block = shellClose.closest?.("[data-code-block]");
+      const st = block ? shellRunnerState.get(block) : null;
+      if (st) {
+        if (st.status === "running") {
+          stopShellCodeBlock(block);
+        }
+        try { st.abortCtrl?.abort(); } catch {}
+        st.box?.remove?.();
+        shellRunnerState.delete(block);
+        syncShellRunButton(block, false);
+      } else {
+        shellClose.closest?.("[data-shell-runner]")?.remove?.();
+      }
+      return;
+    }
     const foldBtn = ev.target?.closest?.("[data-code-fold]");
     if (foldBtn) {
       ev.preventDefault();
@@ -69079,13 +69413,19 @@
     const cornerTagInner = isDiff
       ? (diffStatHtml || `<span class="md-code-lang">Diff</span>`)
       : (langLabel ? `<span class="md-code-lang">${esc(langLabel)}</span>` : "");
+    const rawTagLow = rawTag.toLowerCase();
+    const isShellRunnable = !streamingOpen && /^(?:bash|sh|zsh|shell)$/.test(rawTagLow);
+    const runBtnHtml = isShellRunnable
+      ? `<button type="button" class="mini-btn md-run-btn" data-run-code aria-pressed="false" aria-label="${esc(tx("md.runCodeAria", "运行 Shell 命令"))}"><svg class="ico md-run-svg" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 2.2v7.6L9.8 6 3 2.2Z"/></svg><span class="md-run-lbl">${esc(tx("md.runCode", "运行"))}</span></button>`
+      : "";
     const barTagHtml = cornerTagInner ? `${cornerTagInner}<span class="md-code-sep" aria-hidden="true"></span>` : "";
-    const codeBarHtml = `<div class="md-code-bar">${barTagHtml}<button type="button" class="mini-btn md-copy-btn" data-copy-code aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${ICON_MD_COPY}<span class="md-copy-lbl">${esc(tx("common.copy", "复制"))}</span></button></div>`;
+    const codeBarHtml = `<div class="md-code-bar">${barTagHtml}${runBtnHtml}<button type="button" class="mini-btn md-copy-btn" data-copy-code aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${ICON_MD_COPY}<span class="md-copy-lbl">${esc(tx("common.copy", "复制"))}</span></button></div>`;
     const foldBtnHtml = collapsible
       ? `<button type="button" class="md-code-fold-btn" data-code-fold aria-expanded="false">${ICON_MD_CHEV}<span data-fold-label>${esc(tx("md.expandCode", "展开剩余 {n} 行", { n: remain }))}</span></button>`
       : "";
     const openFenceAttr = streamingOpen ? ' data-stream-open-fence="1"' : "";
-    return `<div class="md-code${isDiff ? " is-diff" : ""}${cornerTagInner ? " has-tag" : ""}${collapsible ? " is-collapsed" : ""}" data-code-block${openFenceAttr}${collapsible ? ` data-foldable="1" data-total-lines="${totalLines}" data-head-lines="${CODE_FOLD_HEAD}"` : ""}>` +
+    const shellAttr = isShellRunnable ? ' data-runnable-shell="1"' : "";
+    return `<div class="md-code${isDiff ? " is-diff" : ""}${cornerTagInner ? " has-tag" : ""}${collapsible ? " is-collapsed" : ""}" data-code-block${openFenceAttr}${shellAttr}${collapsible ? ` data-foldable="1" data-total-lines="${totalLines}" data-head-lines="${CODE_FOLD_HEAD}"` : ""}>` +
       `<div class="md-code-surface">${codeBarHtml}<div class="md-code-body"><pre><code${lang ? ` data-lang="${lang.id}"` : ""}>${bodyCodeHtml}</code></pre></div>${foldBtnHtml}</div></div>`;
   }
   function renderMdGallery(rawItems) {

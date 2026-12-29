@@ -3630,13 +3630,19 @@
     const cornerTagInner = isDiff
       ? (diffStatHtml || `<span class="md-code-lang">Diff</span>`)
       : (langLabel ? `<span class="md-code-lang">${esc(langLabel)}</span>` : "");
+    const rawTagLow = rawTag.toLowerCase();
+    const isShellRunnable = !streamingOpen && /^(?:bash|sh|zsh|shell)$/.test(rawTagLow);
+    const runBtnHtml = isShellRunnable
+      ? `<button type="button" class="mini-btn md-run-btn" data-run-code aria-pressed="false" aria-label="${esc(tx("md.runCodeAria", "运行 Shell 命令"))}"><svg class="ico md-run-svg" viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M3 2.2v7.6L9.8 6 3 2.2Z"/></svg><span class="md-run-lbl">${esc(tx("md.runCode", "运行"))}</span></button>`
+      : "";
     const barTagHtml = cornerTagInner ? `${cornerTagInner}<span class="md-code-sep" aria-hidden="true"></span>` : "";
-    const codeBarHtml = `<div class="md-code-bar">${barTagHtml}<button type="button" class="mini-btn md-copy-btn" data-copy-code aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${ICON_MD_COPY}<span class="md-copy-lbl">${esc(tx("common.copy", "复制"))}</span></button></div>`;
+    const codeBarHtml = `<div class="md-code-bar">${barTagHtml}${runBtnHtml}<button type="button" class="mini-btn md-copy-btn" data-copy-code aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${ICON_MD_COPY}<span class="md-copy-lbl">${esc(tx("common.copy", "复制"))}</span></button></div>`;
     const foldBtnHtml = collapsible
       ? `<button type="button" class="md-code-fold-btn" data-code-fold aria-expanded="false">${ICON_MD_CHEV}<span data-fold-label>${esc(tx("md.expandCode", "展开剩余 {n} 行", { n: remain }))}</span></button>`
       : "";
     const openFenceAttr = streamingOpen ? ' data-stream-open-fence="1"' : "";
-    return `<div class="md-code${isDiff ? " is-diff" : ""}${cornerTagInner ? " has-tag" : ""}${collapsible ? " is-collapsed" : ""}" data-code-block${openFenceAttr}${collapsible ? ` data-foldable="1" data-total-lines="${totalLines}" data-head-lines="${CODE_FOLD_HEAD}"` : ""}>` +
+    const shellAttr = isShellRunnable ? ' data-runnable-shell="1"' : "";
+    return `<div class="md-code${isDiff ? " is-diff" : ""}${cornerTagInner ? " has-tag" : ""}${collapsible ? " is-collapsed" : ""}" data-code-block${openFenceAttr}${shellAttr}${collapsible ? ` data-foldable="1" data-total-lines="${totalLines}" data-head-lines="${CODE_FOLD_HEAD}"` : ""}>` +
       `<div class="md-code-surface">${codeBarHtml}<div class="md-code-body"><pre><code${lang ? ` data-lang="${lang.id}"` : ""}>${bodyCodeHtml}</code></pre></div>${foldBtnHtml}</div></div>`;
   }
   function renderMdGallery(rawItems) {

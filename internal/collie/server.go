@@ -95,6 +95,9 @@ type Server struct {
 
 	superCacheMu sync.Mutex
 	superCache   [2]superHTTPCacheSlot
+
+	shellRunnerOnce sync.Once
+	shellRun        *shellRunner
 }
 
 func (s *Server) broadcasterRunning() bool {
@@ -426,6 +429,9 @@ func (s *Server) Routes() http.Handler {
 	// Whitelisted cross-device UI appearance & copy preferences.
 	api("GET /api/ui-prefs", s.getUIPrefs)
 	api("PATCH /api/ui-prefs", s.patchUIPrefs)
+	api("POST /api/shell/run", s.handleShellRun)
+	api("GET /api/shell/run/{id}/stream", s.handleShellStream)
+	api("POST /api/shell/run/{id}/stop", s.handleShellStop)
 	api("GET /api/events", s.streamState)
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
 	s.superRoutes(mux)
