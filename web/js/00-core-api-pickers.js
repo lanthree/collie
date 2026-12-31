@@ -171,6 +171,7 @@
       : lazyAssetUrl(fileName, 'link[rel="stylesheet"][href*="app.css"]', "app.css");
   }
   function versionedIconSrc() {
+    if (window.__collieIdentityCache?.defaultIcon) return window.__collieIdentityCache.defaultIcon;
     try {
       const iconEl = document.querySelector?.('link[rel="icon"][href*="icon.svg"]');
       const href = iconEl?.getAttribute?.("href") || "";
@@ -212,6 +213,15 @@
     default_name: "Collie", max_name_runes: 32, max_avatar_bytes: 65536,
     loaded: false, rev: 0,
   };
+  const cachedIdentity = window.__collieIdentityCache?.profile;
+  if (cachedIdentity) Object.assign(identityProfile, cachedIdentity, { loaded: true });
+  function clearIdentityCache() {
+    window.__collieIdentityCache?.clear();
+    identityProfile.rev++;
+    Object.assign(identityProfile, { name: "Collie", assistant_name: "", assistant_avatar: "", loaded: false });
+    applyIdentityToChrome({ chromeOnly: true });
+  }
+  window.addEventListener("collie-identity-cleared", clearIdentityCache);
   let identityLoadPromise = null;
   const peerAvatarMap = new Map(); // peer id -> sanitized avatar src ("" = default)
   let peerHubAvatarSrc = "";
@@ -381,17 +391,18 @@
     identityProfile.loaded = true;
     identityProfile.rev++;
   }
-  async function loadIdentity(force) {
+  async function loadIdentity(force, opts = {}) {
     if (identityLoadPromise && !force) return identityLoadPromise;
     identityLoadPromise = (async () => {
       try {
-        const prevName = identityDisplayName();
-        const prevAvatar = collieAvatarSrc();
+        const prevName = identityDisplayName(), prevAvatar = collieAvatarSrc();
+        const epoch = window.__collieIdentityCache?.epoch;
+        const token = authBackup.get();
         const v = await api("/api/identity");
+        if (epoch !== window.__collieIdentityCache?.epoch || token !== authBackup.get()) return;
         applyIdentityView(v);
-        if (force || identityDisplayName() !== prevName || collieAvatarSrc() !== prevAvatar) {
-          applyIdentityToChrome();
-        }
+        window.__collieIdentityCache?.write(v);
+        applyIdentityToChrome({ chromeOnly: (typeof opts.chromeOnly === "function" ? opts.chromeOnly() : opts.chromeOnly) || (!force && identityDisplayName() === prevName && collieAvatarSrc() === prevAvatar) });
       } catch {
         // Old hub / offline / demo mock gap: built-in defaults keep the UI usable.
         identityProfile.loaded = true;
@@ -404,6 +415,7 @@
   async function saveIdentityPatch(patch) {
     const v = await api("/api/identity", { method: "POST", body: patch });
     applyIdentityView(v);
+    window.__collieIdentityCache?.write(v);
     applyIdentityToChrome();
     loadPeerAvatarMap({ force: true }).catch(() => {});
     return v;
@@ -524,7 +536,15 @@
     } catch {}
   }
   // Invalidate caches and repaint all identity surfaces.
-  function applyIdentityToChrome() {
+  function applyIdentityToChrome(opts = {}) {
+    try {
+      const icon = $('link[rel="icon"]');
+      if (icon) {
+        icon.href = collieAvatarSrc();
+        if (collieAvatarSrc() === COLLIE_ICON_SRC) icon.type = "image/svg+xml";
+        else icon.removeAttribute("type");
+      }
+    } catch {}
     try {
       const title = $(".plan-title");
       if (title) title.textContent = identityDisplayName();
@@ -550,6 +570,7 @@
       if (sheetName) sheetName.textContent = identityDisplayName();
     } catch {}
     syncNavCollieLabel();
+    if (opts.chromeOnly) return;
     for (const sel of ["#super-thread"]) {
       const el = $(sel);
       if (el) { el._html = ""; el._sig = ""; }
@@ -1367,9 +1388,10 @@
     get() { try { return (localStorage.getItem(AUTH_TOKEN_KEY) || "").trim(); } catch { return ""; } },
     set(tok) {
       const v = String(tok || "").trim();
+      if (v !== authBackup.get()) clearIdentityCache();
       try { if (v) localStorage.setItem(AUTH_TOKEN_KEY, v); else localStorage.removeItem(AUTH_TOKEN_KEY); } catch {}
     },
-    clear() { try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch {} },
+    clear() { clearIdentityCache(); try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch {} },
   };
   // Local instant-paint snapshot cache state (bridged with web/cache.js).
   let hydratedFromCache = false;

@@ -65,6 +65,7 @@
     return run;
   }
   async function _runBoot() {
+    applyIdentityToChrome({ chromeOnly: true });
     let paintedFromCache = false;
     let swrDeferredMobColdLanding = false;
     try {
@@ -116,7 +117,7 @@
       const rest = q.toString();
       history.replaceState(history.state, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
       const isAccountSwitch = !!(code || (t && t.trim() !== authBackup.get()));
-      if (isAccountSwitch) clearSnapCache();
+      if (isAccountSwitch) { clearSnapCache(); clearIdentityCache(); }
       let authRedirect = "";
       try { authRedirect = (code ? await pair(code) : await login(t)) || ""; }
       catch (err) {
@@ -129,6 +130,7 @@
     }
 
     await api("/api/session", { timeout: 8000 });
+    loadIdentity(false, { chromeOnly: () => !booted });
     cancelBootRetry();
     cancelSessionAutoRecover();
     cancelLoginSelfHeal();
@@ -340,7 +342,6 @@
       });
     }
     // Load custom identity, UI preferences (if not already delivered via /api/super), & peer avatars asynchronously.
-    loadIdentity();
     if (typeof loadUIPrefs === "function" && !uiPrefsSynced) loadUIPrefs();
     loadPeerAvatarMap();
     // Poll external sessions / history only while visible and the sidebar (or ext view) is actually open.

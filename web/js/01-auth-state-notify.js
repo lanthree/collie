@@ -305,6 +305,7 @@
     if (tip) tip.hidden = !(isStandaloneMode() || loginPairFailed);
   }
   function showLogin(opts = {}) {
+    clearIdentityCache();
     if (opts.pairFailed) loginPairFailed = true;
     loginSeq++;
     bootInFlight = null;

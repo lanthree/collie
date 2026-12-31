@@ -115,7 +115,7 @@ func TestAssistantIdentityFrontendContract(t *testing.T) {
 		`function patchPeerCardAvatar()`,
 		`box.innerHTML = collieAvatarImgHTML()`,
 		// Boot loaders (fire-and-forget with repaint on arrival).
-		"loadIdentity();",
+		"loadIdentity(false, { chromeOnly: () => !booted });",
 		"loadPeerAvatarMap();",
 		// Avatar src is always HTML-escaped before injection.
 		`<img src="${esc(src)}" alt=""${avatarIsRasterSrc(src) ? ' class="av-bitmap"' : ""}>`,
@@ -173,7 +173,7 @@ func TestAssistantIdentityFrontendContract(t *testing.T) {
 	// 4) CSS contract: new layout classes plus the dark-mode invert opt-out
 	//    for bitmap avatars, in both the embedded and demo stylesheets.
 	cssMarkers := []string{
-		`img.av-bitmap { object-fit: cover; }`,
+		`img.av-bitmap { object-fit: cover; border: 0; padding: 0; box-shadow: none; }`,
 		`:root:not([data-theme="light"]) .avatar img.av-bitmap,`,
 		`:root[data-theme="dark"] .avatar img.av-bitmap,`,
 		`:root:not([data-theme="light"]) .nav-ico img.av-bitmap,`,

@@ -87,6 +87,104 @@
   <meta name="apple-mobile-web-app-title" content="Collie">
   <title>Collie 演示</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <!-- Device-local identity only: public HTML never contains hub identity data. -->
+  <script id="identity-cache-script">
+  (() => {
+    const key = "collie.identity", tokenKey = "collie.authToken";
+    let epoch = 0, observer = null, profile = null;
+    function clear() {
+      epoch++;
+      profile = null;
+      observer?.disconnect();
+      try { localStorage.removeItem(key); } catch {}
+    }
+    function valid(v) {
+      if (!v || typeof v !== "object" || Array.isArray(v)
+        || typeof v.assistant_name !== "string" || [...v.assistant_name].length > 32
+        || /[\x00-\x1f\x7f]/.test(v.assistant_name)
+        || typeof v.assistant_avatar !== "string") return null;
+      const avatar = v.assistant_avatar;
+      if (avatar) {
+        const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(avatar);
+        if (!m || m[2].length % 4 || m[2].length > 87384) return null;
+        try {
+          const payload = m[2], padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+          if (payload.length / 4 * 3 - padding > 65536) return null;
+          // Canonical base64 requires zero unused bits in the final sextet.
+          const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+          if (padding && (alphabet.indexOf(payload[payload.length - padding - 1]) & (padding === 2 ? 15 : 3))) return null;
+          const bytes = atob(payload.slice(0, 16));
+          const signature = m[1] === "png" ? bytes.startsWith("\x89PNG\r\n\x1a\n")
+            : m[1] === "jpeg" ? bytes.startsWith("\xff\xd8\xff")
+            : bytes.startsWith("RIFF") && bytes.slice(8, 12) === "WEBP";
+          if (!signature) return null;
+        } catch { return null; }
+      }
+      return { assistant_name: v.assistant_name.trim(), assistant_avatar: avatar };
+    }
+    function read() {
+      try {
+        const q = new URLSearchParams(location.search);
+        const token = (localStorage.getItem(tokenKey) || "").trim();
+        if (!token || q.has("pair") || (q.has("t") && q.get("t").trim() !== token)) { clear(); return null; }
+        const raw = localStorage.getItem(key) || "null";
+        if (raw.length > 90000) { clear(); return null; }
+        const v = JSON.parse(raw);
+        const profile = valid(v);
+        if (!profile) clear();
+        return profile;
+      } catch { clear(); return null; }
+    }
+    function write(v) {
+      const next = valid(v);
+      if (!next) { clear(); return; }
+      try {
+        // Cookie-only sessions deliberately do not reuse identity across reloads.
+        if (!(localStorage.getItem(tokenKey) || "").trim()) { clear(); return; }
+        localStorage.setItem(key, JSON.stringify(next));
+        profile = next;
+      } catch { clear(); }
+    }
+    function paint(v) {
+      const name = v.assistant_name || "Collie";
+      let complete = true;
+      for (const selector of [".plan-title", "#mob-sheet-name"]) {
+        const el = document.querySelector(selector);
+        if (!el) complete = false;
+        else if (el.textContent !== name) el.textContent = name;
+      }
+      if (!v.assistant_avatar) return complete;
+      for (const selector of ["#nav-collie .nav-ico", "#mob-collie-ico", "#mob-sheet-av"]) {
+        const el = document.querySelector(selector);
+        if (!el) { complete = false; continue; }
+        if (el.firstElementChild?.getAttribute("src") === v.assistant_avatar) continue;
+        const img = document.createElement("img");
+        img.src = v.assistant_avatar; img.alt = ""; img.className = "av-bitmap";
+        el.replaceChildren(img);
+      }
+      const icon = document.querySelector('link[rel="icon"]');
+      if (icon && icon.getAttribute("href") !== v.assistant_avatar) {
+        icon.href = v.assistant_avatar; icon.removeAttribute("type");
+      }
+      return complete && !!icon;
+    }
+    window.__collieIdentityCache = { read, write, clear, valid,
+      defaultIcon: document.querySelector('link[rel="icon"]')?.getAttribute("href"),
+      get profile() { return profile; }, get epoch() { return epoch; } };
+    profile = read();
+    if (profile && !paint(profile)) {
+      observer = new MutationObserver(() => { if (profile && paint(profile)) observer.disconnect(); });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      document.addEventListener("DOMContentLoaded", () => observer.disconnect(), { once: true });
+    }
+    window.addEventListener("storage", (event) => {
+      if (event.key === tokenKey || event.key === null) {
+        clear();
+        window.dispatchEvent(new Event("collie-identity-cleared"));
+      }
+    });
+  })();
+  </script>
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
   <link rel="stylesheet" href="app.css">
 </head>
